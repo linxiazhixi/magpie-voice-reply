@@ -196,12 +196,14 @@ describe("hooks.onResponse", () => {
     store.updateAgent("codex", { attached: true, speaking: true });
 
     const spoken = [];
-    let stopCalls = 0;
+    let stopAllCalls = 0;
+    const stoppedAgents = [];
     const fakeHost = {
       store,
       engine: {
-        getPlaybackStatus: () => ({ speaking: true, agentId: "codex", queued: 0 }),
-        stop: () => { stopCalls++; },
+        getPlaybackStatus: () => ({ speaking: true, agentId: "antigravity", queued: 0 }),
+        stop: () => { stopAllCalls++; },
+        stopAgent: (aid) => { stoppedAgents.push(aid); },
         speak: async (arg) => {
           spoken.push(arg);
           return { ok: true };
@@ -221,7 +223,8 @@ describe("hooks.onResponse", () => {
         { role: "user", content: "[SUGGESTION MODE: Suggest what the user might naturally type next into Claude Code.]" },
       ],
     }, sugCtx)).toBeUndefined();
-    expect(stopCalls).toBe(0);
+    expect(stopAllCalls).toBe(0);
+    expect(stoppedAgents).toEqual([]);
     expect(sugCtx.state.isAuxRequest).toBe(true);
     await hooks.onResponse(
       { stop_reason: "end_turn", content: [{ type: "text", text: "我想要一只狗" }] },
@@ -229,17 +232,31 @@ describe("hooks.onResponse", () => {
     );
     expect(spoken.length).toBe(0);
 
-    // Sending a genuine new user message stops ongoing TTS when stopOnNewMessage=true
+    // Default stopOnNewMessage="same_agent": sending a new message in codex calls stopAgent("codex") without stopping antigravity
     const newMsgCtx = { agent: "codex", protocol: "anthropic", state: {} };
     await hooks.onRequest({ messages: [{ role: "user", content: "下一题" }] }, newMsgCtx);
-    expect(stopCalls).toBe(1);
+    expect(stopAllCalls).toBe(0);
+    expect(stoppedAgents).toEqual(["codex"]);
     expect(newMsgCtx.state.isAuxRequest).toBe(false);
 
-    // When stopOnNewMessage is turned off, new user message does not stop TTS
-    store.updateConfig({ stopOnNewMessage: false });
-    await hooks.onRequest({ messages: [{ role: "user", content: "再问一句" }] }, { agent: "codex", state: {} });
-    expect(stopCalls).toBe(1);
+    // stopOnNewMessage="all": sending a new message stops all agents globally
+    store.updateConfig({ stopOnNewMessage: "all" });
+    await hooks.onRequest({ messages: [{ role: "user", content: "全部停" }] }, { agent: "codex", state: {} });
+    expect(stopAllCalls).toBe(1);
+    expect(stoppedAgents).toEqual(["codex"]);
+
+    // stopOnNewMessage="off": sending a new message stops nothing
+    store.updateConfig({ stopOnNewMessage: "off" });
+    await hooks.onRequest({ messages: [{ role: "user", content: "继续读" }] }, { agent: "codex", state: {} });
+    expect(stopAllCalls).toBe(1);
+    expect(stoppedAgents).toEqual(["codex"]);
+
+    // Legacy boolean compatibility: false -> "off", true -> "same_agent"
     store.updateConfig({ stopOnNewMessage: true });
+    expect(store.getConfig().stopOnNewMessage).toBe("same_agent");
+    store.updateConfig({ stopOnNewMessage: false });
+    expect(store.getConfig().stopOnNewMessage).toBe("off");
+    store.updateConfig({ stopOnNewMessage: "same_agent" });
 
     // Unchecked claude-desktop should not speak
     await hooks.onResponse(

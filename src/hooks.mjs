@@ -28,14 +28,27 @@ export function createVoiceHooks(getHost = voiceReplyHost) {
         if (!isAux) {
           const host = getHost({}, ctx.options || {});
           const cfg = host?.store?.getConfig();
-          if (cfg?.enabled && cfg?.stopOnNewMessage) {
+          const stopMode = cfg?.stopOnNewMessage;
+          if (cfg?.enabled && stopMode && stopMode !== "off") {
             const rawAgent = ctx.agent || ctx.caller?.agent || "";
             const agentId = normalizeAgentId(rawAgent);
             const agent = agentId ? host.store.getAgent(agentId) : null;
             if (agent?.attached && isRealUserMessageRequest(body)) {
-              const pb = host.engine.getPlaybackStatus?.();
-              if (!pb || pb.speaking || pb.queued > 0) {
-                host.engine.stop?.();
+              if (stopMode === "all") {
+                const pb = host.engine.getPlaybackStatus?.();
+                if (!pb || pb.speaking || pb.queued > 0) {
+                  host.engine.stop?.();
+                }
+              } else {
+                // "same_agent": stop only the agent receiving the new user prompt, leaving others speaking
+                if (typeof host.engine.stopAgent === "function") {
+                  host.engine.stopAgent(agentId);
+                } else {
+                  const pb = host.engine.getPlaybackStatus?.();
+                  if (pb?.speaking && pb.agentId === agentId) {
+                    host.engine.stop?.();
+                  }
+                }
               }
             }
           }

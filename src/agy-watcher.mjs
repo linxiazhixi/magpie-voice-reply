@@ -130,8 +130,14 @@ export function createAntigravityWatcher({ store, engine, pollMs = 700 } = {}) {
 
     tracked.set(file.path, { size: file.size, mtimeMs: file.mtimeMs, maxStepIndex: maxStep, maxUserStep });
 
-    if (sawNewUserInput && cfg.stopOnNewMessage && freshReplies.length === 0) {
-      engine.stop?.();
+    if (sawNewUserInput && cfg.stopOnNewMessage && cfg.stopOnNewMessage !== "off" && freshReplies.length === 0) {
+      if (cfg.stopOnNewMessage === "all") {
+        engine.stop?.();
+      } else if (typeof engine.stopAgent === "function") {
+        engine.stopAgent("antigravity");
+      } else if (engine.getPlaybackStatus?.().agentId === "antigravity") {
+        engine.stop?.();
+      }
     }
 
     if (freshReplies.length === 0) return;

@@ -115,7 +115,7 @@ export function createDefaultConfig() {
     autoFallback: true,
     multiAgentMode: "only_foreground", // "only_foreground" | "queue" | "interrupt"
     announceAgentPrefix: false,
-    stopOnNewMessage: true,
+    stopOnNewMessage: "same_agent", // "same_agent" | "all" | "off"
     interruptPrevious: true,
     skipToolOnlyTurns: true,
     skipAuxiliaryRequests: true,
@@ -324,6 +324,16 @@ export function mergeWithDefaults(raw) {
   const validMultiModes = ["only_foreground", "queue", "interrupt"];
   const multiAgentMode = validMultiModes.includes(raw.multiAgentMode) ? raw.multiAgentMode : def.multiAgentMode;
 
+  const validStopOnNew = ["same_agent", "all", "off"];
+  let stopOnNewMessage = def.stopOnNewMessage;
+  if (validStopOnNew.includes(raw.stopOnNewMessage)) {
+    stopOnNewMessage = raw.stopOnNewMessage;
+  } else if (raw.stopOnNewMessage === false) {
+    stopOnNewMessage = "off";
+  } else if (raw.stopOnNewMessage === true) {
+    stopOnNewMessage = "same_agent";
+  }
+
   return {
     version: 1,
     enabled: raw.enabled !== undefined ? Boolean(raw.enabled) : def.enabled,
@@ -332,7 +342,7 @@ export function mergeWithDefaults(raw) {
     autoFallback: raw.autoFallback !== undefined ? Boolean(raw.autoFallback) : def.autoFallback,
     multiAgentMode,
     announceAgentPrefix: raw.announceAgentPrefix !== undefined ? Boolean(raw.announceAgentPrefix) : def.announceAgentPrefix,
-    stopOnNewMessage: raw.stopOnNewMessage !== undefined ? Boolean(raw.stopOnNewMessage) : def.stopOnNewMessage,
+    stopOnNewMessage,
     interruptPrevious: raw.interruptPrevious !== undefined ? Boolean(raw.interruptPrevious) : def.interruptPrevious,
     skipToolOnlyTurns: raw.skipToolOnlyTurns !== undefined ? Boolean(raw.skipToolOnlyTurns) : def.skipToolOnlyTurns,
     skipAuxiliaryRequests: raw.skipAuxiliaryRequests !== undefined ? Boolean(raw.skipAuxiliaryRequests) : def.skipAuxiliaryRequests,

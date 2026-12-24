@@ -147,8 +147,9 @@ export function createVoiceServer({
       const patch = { speaking: nextSpeaking };
       if (typeof body.attached === "boolean") patch.attached = body.attached;
       store.updateAgent(agentId, patch);
-      if (!nextSpeaking && engine.getPlaybackStatus().agentId === agentId) {
-        engine.stop();
+      if (!nextSpeaking) {
+        if (typeof engine.stopAgent === "function") engine.stopAgent(agentId);
+        else if (engine.getPlaybackStatus().agentId === agentId) engine.stop();
       }
       return Response.json(buildBallState(), { headers });
     }
@@ -248,8 +249,9 @@ export function createVoiceServer({
           if (cleanPos) patch.ballPosition = cleanPos;
         }
         store.updateAgent(agentId, patch);
-        if ((patch.attached === false || patch.speaking === false) && engine.getPlaybackStatus().agentId === agentId) {
-          engine.stop();
+        if (patch.attached === false || patch.speaking === false) {
+          if (typeof engine.stopAgent === "function") engine.stopAgent(agentId);
+          else if (engine.getPlaybackStatus().agentId === agentId) engine.stop();
         }
         return Response.json(buildFullState(), { headers });
       }

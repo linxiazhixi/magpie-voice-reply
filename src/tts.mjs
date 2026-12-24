@@ -984,8 +984,27 @@ export function createVoiceEngine({ store, onStateChange } = {}) {
   }
 
   function stop() {
+    for (const item of queue) item.resolve?.({ ok: false, aborted: true });
     queue = [];
     killCurrentPlayback();
+  }
+
+  function stopAgent(agentId) {
+    if (!agentId) return;
+    const kept = [];
+    for (const item of queue) {
+      if (item.agentId === agentId) {
+        item.resolve?.({ ok: false, aborted: true });
+      } else {
+        kept.push(item);
+      }
+    }
+    queue = kept;
+    if (activeJob && activeJob.agentId === agentId) {
+      killCurrentPlayback();
+    } else {
+      notify();
+    }
   }
 
   function getPlaybackStatus() {
@@ -1187,6 +1206,7 @@ export function createVoiceEngine({ store, onStateChange } = {}) {
   return {
     speak,
     stop,
+    stopAgent,
     getPlaybackStatus,
   };
 }
