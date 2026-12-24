@@ -475,21 +475,22 @@
       <div class="card-head">
         <div>
           <h2>3. 窗口悬浮球设置</h2>
-          <p class="sub">完全由 Magpie 插件自动托管（无需开机自启），右键悬浮球可切模型/闭嘴，按住拖动可微调边距。</p>
+          <p class="sub">完全由 Magpie 插件自动托管（无需开机自启）。按住悬浮球可拖到任意位置，每个 Agent 独立记忆、拖到哪停在哪；下方边距仅作为未单独拖动时的默认初始位置。</p>
         </div>
       </div>
       <div class="option-stack">
         <label class="switch">
           <input type="checkbox" id="chk-ball-enabled">
-          <span>启用桌面窗口右下角悬浮球</span>
+          <span>启用桌面窗口悬浮球（仅朗读时动态闪烁）</span>
         </label>
         <div class="num-row">
           <label>尺寸(px) <input type="number" id="num-ball-size" min="32" max="72"></label>
-          <label>距右侧(px) <input type="number" id="num-ball-mr" min="4" max="600"></label>
-          <label>距底部(px) <input type="number" id="num-ball-mb" min="4" max="600"></label>
+          <label>默认距右(px) <input type="number" id="num-ball-mr" min="4" max="600"></label>
+          <label>默认距底(px) <input type="number" id="num-ball-mb" min="4" max="600"></label>
         </div>
-        <div style="margin-top:4px;">
+        <div class="row" style="margin-top:4px;">
           <button type="button" class="sm primary" id="btn-save-behavior">保存行为与悬浮球设置</button>
+          <button type="button" class="sm" id="btn-reset-all-pos" title="清除所有 Agent 的单独拖动位置，恢复到默认右下角">重置全部窗口球位</button>
         </div>
       </div>
     </div>
@@ -877,8 +878,12 @@
       });
       tdVoice.append(inp);
 
-      // Col 6: Replay last reply button
+      // Col 6: Replay last reply & optional per-agent ball position reset
       const tdReplay = document.createElement("td");
+      const actionWrap = document.createElement("div");
+      actionWrap.className = "row";
+      actionWrap.style.gap = "6px";
+      actionWrap.style.flexWrap = "nowrap";
       const lastInfo = (state.lastReplies || {})[agent.id];
       const btnReplay = document.createElement("button");
       btnReplay.type = "button";
@@ -899,7 +904,30 @@
           btnReplay.disabled = !((state.lastReplies || {})[agent.id]?.hasReply);
         }
       });
-      tdReplay.append(btnReplay);
+      actionWrap.append(btnReplay);
+
+      if (agent.ballPosition) {
+        const btnResetPos = document.createElement("button");
+        btnResetPos.type = "button";
+        btnResetPos.className = "sm";
+        btnResetPos.textContent = "复位球";
+        btnResetPos.title = `当前已单独定位 (${agent.ballPosition.anchor}: ${agent.ballPosition.offsetX}, ${agent.ballPosition.offsetY})，点击恢复默认位置`;
+        btnResetPos.addEventListener("click", async () => {
+          try {
+            state = await api(`/api/agents/${encodeURIComponent(agent.id)}`, {
+              method: "POST",
+              body: { ballPosition: null },
+            });
+            renderAll(false);
+            showToast(`已重置 ${agent.label} 的悬浮球位置`);
+          } catch (err) {
+            showToast(err.message, true);
+          }
+        });
+        actionWrap.append(btnResetPos);
+      }
+
+      tdReplay.append(actionWrap);
 
       tr.append(tdAttach, tdName, tdSpeak, tdProf, tdVoice, tdReplay);
       tbody.append(tr);
@@ -1532,6 +1560,16 @@
   }
 
   $("btn-save-behavior").addEventListener("click", () => saveBehavior(false));
+  $("btn-reset-all-pos").addEventListener("click", async () => {
+    try {
+      await api("/api/ball/offset", { method: "POST", body: { resetAll: true } });
+      state = await api("/api/state");
+      renderAll(false);
+      showToast("已重置全部窗口的悬浮球位置");
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
   $("sel-multi-mode").addEventListener("change", () => saveBehavior(false));
   for (const id of ["chk-ball-enabled", "chk-announce-prefix", "chk-skip-aux", "chk-interrupt", "chk-skip-tools", "chk-strip-code", "chk-strip-urls"]) {
     $(id).addEventListener("change", () => saveBehavior(false));

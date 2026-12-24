@@ -4,6 +4,7 @@
 import { randomBytes } from "node:crypto";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { sanitizeBallPosition } from "./store.mjs";
 import { cleanTextForSpeech, normalizeAgentId } from "./text-extractor.mjs";
 import { fetchModelsForProfile, fetchVoicesForProfile } from "./tts.mjs";
 
@@ -89,6 +90,7 @@ export function createVoiceServer({
           shortLabel: a.shortLabel,
           attached: a.attached,
           speaking: a.speaking,
+          ballPosition: a.ballPosition || null,
           hasLastReply: Boolean(last?.text),
           lastReplyPreview: last?.text ? last.text.slice(0, 60) : "",
           processHints: a.processHints,
@@ -171,6 +173,28 @@ export function createVoiceServer({
     if (url.pathname === "/api/ball/offset" && request.method === "POST") {
       if (!hasAnyValidToken(request)) return new Response("Forbidden", { status: 403, headers });
       const body = await request.json().catch(() => ({}));
+      const rawAgentId = typeof body.agentId === "string" ? body.agentId.trim() : "";
+      if (rawAgentId) {
+        const agentId = normalizeAgentId(rawAgentId);
+        if (!store.getAgent(agentId)) {
+          return Response.json({ error: "未知 Agent" }, { status: 404, headers });
+        }
+        if (body.reset === true || body.ballPosition === null) {
+          store.updateAgent(agentId, { ballPosition: null });
+        } else {
+          const nextPos = sanitizeBallPosition(body.ballPosition ?? body);
+          if (!nextPos) {
+            return Response.json({ error: "无效的悬浮球位置" }, { status: 400, headers });
+          }
+          store.updateAgent(agentId, { ballPosition: nextPos });
+        }
+        return Response.json(buildBallState(), { headers });
+      }
+      if (body.resetAll === true) {
+        const nextAgents = store.getConfig().agents.map((a) => ({ ...a, ballPosition: null }));
+        store.updateConfig({ agents: nextAgents });
+        return Response.json(buildBallState(), { headers });
+      }
       const cur = store.getConfig().floatingBall;
       store.updateConfig({
         floatingBall: {
@@ -217,6 +241,12 @@ export function createVoiceServer({
         if (typeof body.speaking === "boolean") patch.speaking = body.speaking;
         if (typeof body.profileId === "string") patch.profileId = body.profileId;
         if (typeof body.voiceOverride === "string") patch.voiceOverride = body.voiceOverride;
+        if (body.ballPosition === null) {
+          patch.ballPosition = null;
+        } else if (body.ballPosition !== undefined) {
+          const cleanPos = sanitizeBallPosition(body.ballPosition);
+          if (cleanPos) patch.ballPosition = cleanPos;
+        }
         store.updateAgent(agentId, patch);
         if ((patch.attached === false || patch.speaking === false) && engine.getPlaybackStatus().agentId === agentId) {
           engine.stop();

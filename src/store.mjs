@@ -15,6 +15,7 @@ export const DEFAULT_AGENTS = [
     speaking: true,
     profileId: "",
     voiceOverride: "",
+    ballPosition: null,
     processHints: ["codex.exe", "openai.codex"],
   },
   {
@@ -25,6 +26,7 @@ export const DEFAULT_AGENTS = [
     speaking: true,
     profileId: "",
     voiceOverride: "",
+    ballPosition: null,
     processHints: ["claude.exe"],
   },
   {
@@ -35,6 +37,7 @@ export const DEFAULT_AGENTS = [
     speaking: true,
     profileId: "",
     voiceOverride: "",
+    ballPosition: null,
     processHints: ["deepseek harness.exe"],
   },
   {
@@ -45,6 +48,7 @@ export const DEFAULT_AGENTS = [
     speaking: true,
     profileId: "",
     voiceOverride: "",
+    ballPosition: null,
     processHints: ["antigravity.exe"],
   },
   {
@@ -55,6 +59,7 @@ export const DEFAULT_AGENTS = [
     speaking: true,
     profileId: "",
     voiceOverride: "",
+    ballPosition: null,
     processHints: ["pi-desktop.exe"],
   },
 ];
@@ -131,6 +136,34 @@ export function createDefaultConfig() {
 
 function isObject(v) {
   return v !== null && typeof v === "object" && !Array.isArray(v);
+}
+
+const VALID_BALL_ANCHORS = ["tl", "tr", "bl", "br"];
+
+export function sanitizeBallPosition(raw) {
+  if (!isObject(raw)) return null;
+  // Backward compatibility if only marginRight / marginBottom is provided
+  if (
+    raw.anchor === undefined
+    && Number.isFinite(Number(raw.marginRight))
+    && Number.isFinite(Number(raw.marginBottom))
+  ) {
+    return {
+      anchor: "br",
+      offsetX: Math.min(4000, Math.max(-4000, Math.round(Number(raw.marginRight)))),
+      offsetY: Math.min(4000, Math.max(-4000, Math.round(Number(raw.marginBottom)))),
+    };
+  }
+  const anchor = VALID_BALL_ANCHORS.includes(raw.anchor) ? raw.anchor : "";
+  if (!anchor) return null;
+  const ox = Number(raw.offsetX);
+  const oy = Number(raw.offsetY);
+  if (!Number.isFinite(ox) || !Number.isFinite(oy)) return null;
+  return {
+    anchor,
+    offsetX: Math.min(4000, Math.max(-4000, Math.round(ox))),
+    offsetY: Math.min(4000, Math.max(-4000, Math.round(oy))),
+  };
 }
 
 const VALID_PROFILE_TYPES = [
@@ -215,8 +248,12 @@ export function mergeWithDefaults(raw) {
         speaking: true,
         profileId: "",
         voiceOverride: "",
+        ballPosition: null,
         processHints: Array.isArray(item.processHints) ? item.processHints : [],
       };
+      const ballPosition = item.ballPosition === null
+        ? null
+        : (item.ballPosition !== undefined ? sanitizeBallPosition(item.ballPosition) : existing.ballPosition);
       byId.set(id, {
         ...existing,
         label: typeof item.label === "string" && item.label.trim() ? item.label.trim() : existing.label,
@@ -225,6 +262,7 @@ export function mergeWithDefaults(raw) {
         speaking: item.speaking !== undefined ? Boolean(item.speaking) : existing.speaking,
         profileId: typeof item.profileId === "string" ? item.profileId.trim() : existing.profileId,
         voiceOverride: typeof item.voiceOverride === "string" ? item.voiceOverride.trim() : existing.voiceOverride,
+        ballPosition,
         processHints: Array.isArray(item.processHints) && item.processHints.length > 0
           ? item.processHints.map((h) => String(h).trim().toLowerCase()).filter(Boolean)
           : existing.processHints,

@@ -1,6 +1,6 @@
 {
   "name": "magpie-voice-reply",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "description": "Magpie plugin for selective per-agent voice replies with floating window toggle ball, custom TTS APIs (Fish Audio / OpenAI-compatible / custom HTTP), and built-in free Edge-TTS fallback.",
   "license": "MIT",
   "type": "module",

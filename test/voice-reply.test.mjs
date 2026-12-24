@@ -330,6 +330,43 @@ describe("server API & custom TTS synthesis", () => {
       const dashJson = await dash.json();
       expect(dashJson.config.agents.find((a) => a.id === "codex").speaking).toBe(false);
       expect(dashJson.lastReplies.codex.hasReply).toBe(true);
+
+      // Per-agent independent floating ball positions (no snapping, persists per agent without touching others)
+      const pos1 = await fetch(`http://127.0.0.1:${port}/api/ball/offset`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${ballToken}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ agentId: "codex", ballPosition: { anchor: "tl", offsetX: 342, offsetY: 128 } }),
+      });
+      expect(pos1.status).toBe(200);
+      const pos1Json = await pos1.json();
+      expect(pos1Json.agents.find((a) => a.id === "codex").ballPosition).toEqual({ anchor: "tl", offsetX: 342, offsetY: 128 });
+      expect(pos1Json.agents.find((a) => a.id === "claude-desktop").ballPosition).toBeNull();
+
+      const pos2 = await fetch(`http://127.0.0.1:${port}/api/ball/offset`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${ballToken}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ agentId: "claude-desktop", ballPosition: { anchor: "br", offsetX: -12, offsetY: 905 } }),
+      });
+      expect(pos2.status).toBe(200);
+      const pos2Json = await pos2.json();
+      expect(pos2Json.agents.find((a) => a.id === "codex").ballPosition).toEqual({ anchor: "tl", offsetX: 342, offsetY: 128 });
+      expect(pos2Json.agents.find((a) => a.id === "claude-desktop").ballPosition).toEqual({ anchor: "br", offsetX: -12, offsetY: 905 });
+
+      // Reset single agent ball position without affecting other agents
+      const rst1 = await fetch(`http://127.0.0.1:${port}/api/ball/offset`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${ballToken}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ agentId: "codex", reset: true }),
+      });
+      expect(rst1.status).toBe(200);
+      const rst1Json = await rst1.json();
+      expect(rst1Json.agents.find((a) => a.id === "codex").ballPosition).toBeNull();
+      expect(rst1Json.agents.find((a) => a.id === "claude-desktop").ballPosition).toEqual({ anchor: "br", offsetX: -12, offsetY: 905 });
+
+      // Reload from disk verifies persistence
+      const reloaded = createVoiceStore({ dataDirectory: dir });
+      expect(reloaded.getAgent("codex").ballPosition).toBeNull();
+      expect(reloaded.getAgent("claude-desktop").ballPosition).toEqual({ anchor: "br", offsetX: -12, offsetY: 905 });
     } finally {
       srv.close();
     }

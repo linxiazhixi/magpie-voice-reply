@@ -221,7 +221,10 @@ class FloatingBallApp:
         self.ball_x = 0
         self.ball_y = 0
         self.pulse_step = 0
+        self.last_ball_render_key = None
         self.menu_open = False
+        # Optimistic per-agent position overrides so releasing a drag never snaps back before poll sync
+        self.local_positions = {}
 
         # Foreground reporting throttle
         self.last_reported_fg = None
@@ -360,17 +363,67 @@ class FloatingBallApp:
         with self.state_lock:
             return self.state
 
-    def compute_position(self, rect, cfg, dpi_scale):
+    def get_effective_ball_position(self, agent):
+        if not agent:
+            return None
+        aid = agent.get("id")
+        if aid and aid in self.local_positions:
+            pos, expire_at = self.local_positions[aid]
+            if time.monotonic() < expire_at:
+                return pos
+            self.local_positions.pop(aid, None)
+        pos = agent.get("ballPosition")
+        return pos if isinstance(pos, dict) else None
+
+    def capture_position(self, rect, bx, by, size, dpi_scale):
+        """Record exact drag drop coordinates relative to the nearest quadrant corner
+        without snapping or moving the ball."""
+        left, top, right, bottom = rect
+        scale = max(1.0, float(dpi_scale or 1.0))
+        cx = bx + size * 0.5
+        cy = by + size * 0.5
+        mid_x = (left + right) * 0.5
+        mid_y = (top + bottom) * 0.5
+
+        horiz = "l" if cx <= mid_x else "r"
+        vert = "t" if cy <= mid_y else "b"
+        anchor = vert + horiz  # "tl" | "tr" | "bl" | "br"
+
+        if horiz == "l":
+            ox = int(round((bx - left) / scale))
+        else:
+            ox = int(round((right - bx - size) / scale))
+
+        if vert == "t":
+            oy = int(round((by - top) / scale))
+        else:
+            oy = int(round((bottom - by - size) / scale))
+
+        ox = max(-4000, min(4000, ox))
+        oy = max(-4000, min(4000, oy))
+        return {"anchor": anchor, "offsetX": ox, "offsetY": oy}
+
+    def compute_position(self, rect, cfg, agent, dpi_scale):
         logical_size = int(cfg.get("size", 46))
         size = max(36, int(round(logical_size * dpi_scale)))
-        margin_r = int(round(int(cfg.get("marginRight", 24)) * dpi_scale))
-        margin_b = int(round(int(cfg.get("marginBottom", 78)) * dpi_scale))
         left, top, right, bottom = rect
-        x = right - size - margin_r
-        y = bottom - size - margin_b
+        pos = self.get_effective_ball_position(agent)
+
+        if isinstance(pos, dict) and pos.get("anchor") in ("tl", "tr", "bl", "br"):
+            anchor = pos["anchor"]
+            ox = int(round(int(pos.get("offsetX", 0)) * dpi_scale))
+            oy = int(round(int(pos.get("offsetY", 0)) * dpi_scale))
+            x = (left + ox) if anchor[1] == "l" else (right - size - ox)
+            y = (top + oy) if anchor[0] == "t" else (bottom - size - oy)
+        else:
+            margin_r = int(round(int(cfg.get("marginRight", 24)) * dpi_scale))
+            margin_b = int(round(int(cfg.get("marginBottom", 78)) * dpi_scale))
+            x = right - size - margin_r
+            y = bottom - size - margin_b
+
         vx1, vy1, vx2, vy2 = get_screen_bounds()
-        x = max(vx1 + 4, min(x, vx2 - size - 4))
-        y = max(vy1 + 4, min(y, vy2 - size - 4))
+        x = max(vx1, min(x, vx2 - size))
+        y = max(vy1, min(y, vy2 - size))
         return x, y, size
 
     def compute_replay_target(self):
@@ -536,19 +589,26 @@ class FloatingBallApp:
         self.send_async("/api/replay", {"agentId": aid, "async": True})
 
     def draw_ball(self, agent, playback, size):
+        is_speaking_enabled = bool(agent.get("speaking"))
+        is_active_audio = bool(playback.get("speaking") and playback.get("agentId") == agent.get("id"))
+        tag = str(agent.get("shortLabel") or agent.get("id", "")[:3]).upper()[:4]
+        anim_phase = (self.pulse_step % 6) if is_active_audio else 0
+
+        render_key = (agent.get("id"), is_speaking_enabled, is_active_audio, anim_phase, size, tag)
+        if render_key == self.last_ball_render_key:
+            return
+        self.last_ball_render_key = render_key
+
         if size != self.phys_ball_size:
             self.phys_ball_size = size
             self.canvas.configure(width=size, height=size)
         c = self.canvas
         c.delete("all")
 
-        is_speaking_enabled = bool(agent.get("speaking"))
-        is_active_audio = bool(playback.get("speaking") and playback.get("agentId") == agent.get("id"))
-
         pad = max(2, int(round(size * 0.055)))
         stroke_outer = max(2.0, size * 0.045)
         if is_active_audio:
-            ring_color = "#5eead4" if (self.pulse_step % 2 == 0) else "#2dd4bf"
+            ring_color = "#5eead4" if (anim_phase % 2 == 0) else "#2dd4bf"
             fill_color = "#0f766e"
             icon_color = "#ecfeff"
         elif is_speaking_enabled:
@@ -576,18 +636,36 @@ class FloatingBallApp:
         ]
         c.create_polygon(body, fill=icon_color, outline="")
 
-        if is_speaking_enabled:
+        if is_active_audio:
+            # Animate sound waves ONLY while this agent is actively speaking
+            wave_step = anim_phase % 3
+            w1 = 4.6 * scale
+            c.create_arc(
+                cx + 2.2 * scale, cy - w1, cx + 2.2 * scale + 2 * w1, cy + w1,
+                start=-52, extent=104, style="arc",
+                outline=icon_color,
+                width=max(1.8, (2.2 if wave_step == 0 else 1.9) * scale),
+            )
+            if wave_step >= 1:
+                w2 = 8.2 * scale
+                c.create_arc(
+                    cx + 2.6 * scale, cy - w2, cx + 2.6 * scale + 2 * w2, cy + w2,
+                    start=-52, extent=104, style="arc",
+                    outline="#ecfeff" if wave_step == 2 else ring_color,
+                    width=max(1.6, (2.1 if wave_step == 2 else 1.7) * scale),
+                )
+        elif is_speaking_enabled:
+            # Completely static when idle (enabled, not currently speaking)
             w1 = 4.6 * scale
             c.create_arc(
                 cx + 2.2 * scale, cy - w1, cx + 2.2 * scale + 2 * w1, cy + w1,
                 start=-52, extent=104, style="arc", outline=icon_color, width=max(1.6, 1.9 * scale)
             )
-            if is_active_audio or self.pulse_step % 4 != 0:
-                w2 = 8.2 * scale
-                c.create_arc(
-                    cx + 2.6 * scale, cy - w2, cx + 2.6 * scale + 2 * w2, cy + w2,
-                    start=-52, extent=104, style="arc", outline=ring_color, width=max(1.4, 1.7 * scale)
-                )
+            w2 = 8.2 * scale
+            c.create_arc(
+                cx + 2.6 * scale, cy - w2, cx + 2.6 * scale + 2 * w2, cy + w2,
+                start=-52, extent=104, style="arc", outline=ring_color, width=max(1.4, 1.7 * scale)
+            )
         else:
             c.create_line(
                 cx - 9.2 * scale, cy + 8.8 * scale,
@@ -596,7 +674,6 @@ class FloatingBallApp:
             )
 
         # Negative pixel font size keeps the agent badge neatly inside the circle at any DPI
-        tag = str(agent.get("shortLabel") or agent.get("id", "")[:3]).upper()[:4]
         font_px = -max(9, int(round(size * 0.19)))
         c.create_text(
             size * 0.5,
@@ -667,9 +744,12 @@ class FloatingBallApp:
                                 self.dpi_scale = get_window_dpi_scale(fg)
                                 self.active_agent = matched
                                 self.active_rect = rect
-                                x, y, size = self.compute_position(rect, fb_cfg, self.dpi_scale)
+                                x, y, size = self.compute_position(rect, fb_cfg, matched, self.dpi_scale)
                                 self.show_at(x, y, size)
-                                self.pulse_step = (self.pulse_step + 1) % 8
+                                if playback.get("speaking") and playback.get("agentId") == matched.get("id"):
+                                    self.pulse_step = (self.pulse_step + 1) % 6
+                                else:
+                                    self.pulse_step = 0
                                 self.draw_ball(matched, playback, size)
                                 if self.replay_visible:
                                     _, _, rsize = self.compute_replay_target()
@@ -686,7 +766,10 @@ class FloatingBallApp:
                     if fresh and fresh.get("attached"):
                         self.active_agent = fresh
                         self.report_foreground(fresh["id"])
-                        self.pulse_step = (self.pulse_step + 1) % 8
+                        if playback.get("speaking") and playback.get("agentId") == fresh.get("id"):
+                            self.pulse_step = (self.pulse_step + 1) % 6
+                        else:
+                            self.pulse_step = 0
                         self.draw_ball(fresh, playback, self.phys_ball_size)
                         if self.replay_visible:
                             self.draw_replay_circle(self.replay_size)
@@ -699,7 +782,10 @@ class FloatingBallApp:
             fresh = next((a for a in agents if a["id"] == self.active_agent["id"]), self.active_agent)
             self.active_agent = fresh
             self.report_foreground(fresh["id"])
-            self.pulse_step = (self.pulse_step + 1) % 8
+            if playback.get("speaking") and playback.get("agentId") == fresh.get("id"):
+                self.pulse_step = (self.pulse_step + 1) % 6
+            else:
+                self.pulse_step = 0
             self.draw_ball(fresh, playback, self.phys_ball_size)
 
         self.root.after(150, self.tick)
@@ -734,12 +820,16 @@ class FloatingBallApp:
         self.dragging = False
         self.drag_moved = False
 
-        if was_drag and self.active_rect:
-            _, _, right, bottom = self.active_rect
-            scale = max(1.0, self.dpi_scale)
-            margin_r = max(4, min(600, int(round((right - self.root.winfo_x() - self.phys_ball_size) / scale))))
-            margin_b = max(4, min(600, int(round((bottom - self.root.winfo_y() - self.phys_ball_size) / scale))))
-            self.send_async("/api/ball/offset", {"marginRight": margin_r, "marginBottom": margin_b})
+        if was_drag and self.active_rect and self.active_agent:
+            aid = self.active_agent["id"]
+            bx = self.root.winfo_x()
+            by = self.root.winfo_y()
+            self.ball_x = bx
+            self.ball_y = by
+            pos = self.capture_position(self.active_rect, bx, by, self.phys_ball_size, self.dpi_scale)
+            self.local_positions[aid] = (pos, time.monotonic() + 2.5)
+            self.active_agent["ballPosition"] = pos
+            self.send_async("/api/ball/offset", {"agentId": aid, "ballPosition": pos})
             return
 
         if self.active_agent:
@@ -792,6 +882,19 @@ class FloatingBallApp:
                     command=lambda target_id=pid: self.send_async("/api/ball/profile", {"profileId": target_id}),
                 )
             menu.add_cascade(label="切换全局 TTS 模型", menu=sub)
+        has_custom_pos = self.get_effective_ball_position(agent) is not None
+
+        def do_reset_pos():
+            self.local_positions[aid] = (None, time.monotonic() + 2.5)
+            if self.active_agent and self.active_agent.get("id") == aid:
+                self.active_agent["ballPosition"] = None
+            self.send_async("/api/ball/offset", {"agentId": aid, "reset": True})
+
+        menu.add_command(
+            label="重置此窗口悬浮球位置",
+            state="normal" if has_custom_pos else "disabled",
+            command=do_reset_pos,
+        )
         menu.add_separator()
         menu.add_command(
             label=f"取消勾选 {label}（隐藏悬浮球）",
