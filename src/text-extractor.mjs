@@ -197,6 +197,88 @@ export function cleanTextForSpeech(rawText, options = {}) {
 }
 
 /**
+ * Detect background/internal helper calls (title generation, topic detection,
+ * prompt suggestions, warmup probes, pure-JSON structured outputs) that desktop
+ * apps fire silently on startup or between turns.
+ */
+export function isAuxiliaryRequest(rawReply, extractedText, ctx = {}) {
+  const trimmed = String(extractedText || "").trim();
+  if (!trimmed) return false;
+
+  // 1. Entire assistant reply is a bare JSON object/array (very common for
+  //    Claude Desktop / Codex title, topic-switch, or classification calls).
+  if ((trimmed.startsWith("{") && trimmed.endsWith("}")) || (trimmed.startsWith("[") && trimmed.endsWith("]"))) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === "object") return true;
+    } catch {
+      // Not valid JSON, treat as normal text
+    }
+  }
+
+  // 2. Inspect request metadata/prompts safely (ctx.request may be a lazy getter)
+  let req = null;
+  try {
+    req = ctx?.request;
+  } catch {
+    req = null;
+  }
+  if (!isObject(req)) return false;
+
+  const clientMeta = isObject(req.client_metadata) ? req.client_metadata : isObject(req.metadata) ? req.metadata : null;
+  const reqKind = String(clientMeta?.request_kind || req.request_kind || "").toLowerCase();
+  if (reqKind && reqKind !== "turn" && reqKind !== "chat" && reqKind !== "message") {
+    return true;
+  }
+
+  const maxTokens = Number(req.max_tokens ?? req.max_output_tokens ?? req.max_completion_tokens ?? 0);
+
+  // Extract a small sample of system/instruction prompt text to detect utility prompts
+  const promptSamples = [];
+  if (typeof req.instructions === "string") promptSamples.push(req.instructions.slice(0, 600));
+  if (typeof req.system === "string") promptSamples.push(req.system.slice(0, 600));
+  else if (Array.isArray(req.system)) {
+    for (const block of req.system.slice(0, 3)) {
+      if (typeof block === "string") promptSamples.push(block.slice(0, 400));
+      else if (isObject(block) && typeof block.text === "string") promptSamples.push(block.text.slice(0, 400));
+    }
+  }
+  const msgList = Array.isArray(req.messages) ? req.messages : Array.isArray(req.input) ? req.input : [];
+  for (const m of msgList.slice(0, 2)) {
+    if (!isObject(m)) continue;
+    if (m.role === "system" || m.role === "developer" || msgList.length === 1) {
+      const text = collectTextParts(m.content);
+      if (text) promptSamples.push(text.slice(0, 500));
+    }
+  }
+  const sample = promptSamples.join("\n").toLowerCase();
+  if (sample) {
+    const auxPatterns = [
+      /generate\s+(?:a\s+)?(?:very\s+)?(?:brief|short|concise)\s+title/,
+      /write\s+(?:a\s+)?(?:short|concise|brief)\s+title/,
+      /title\s+for\s+this\s+conversation/,
+      /conversation\s+title/,
+      /isnewtopic/,
+      /new\s+conversation\s+topic/,
+      /suggest\s+(?:a\s+)?(?:follow[- ]up|next\s+prompt|reply)/,
+      /prompt\s+suggestion/,
+      /extract\s+file\s+paths/,
+      /summarize\s+this\s+conversation\s+in\s+\d+\s+words/,
+      /quota\s+check/,
+      /health\s*check/,
+    ];
+    if (auxPatterns.some((re) => re.test(sample))) {
+      return true;
+    }
+    if (maxTokens > 0 && maxTokens <= 64 && /(title|summary|topic|classify|json|warmup|ping)/.test(sample)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+/**
  * Normalize agent identifiers coming from Magpie ctx.agent or external callers.
  */
 export function normalizeAgentId(rawAgent) {

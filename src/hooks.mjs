@@ -1,9 +1,9 @@
 // Magpie async gateway hook (magpie.hooks).
 // Runs in Bun after a model reply completes (best-effort, non-blocking,
-// never mutates the response sent to the agent).
+// never mutates the request or response sent to the agent).
 
 import { voiceReplyHost } from "./plugin-host.mjs";
-import { cleanTextForSpeech, extractReplyPayload, normalizeAgentId } from "./text-extractor.mjs";
+import { cleanTextForSpeech, extractReplyPayload, isAuxiliaryRequest, normalizeAgentId } from "./text-extractor.mjs";
 
 export function createVoiceHooks(getHost = voiceReplyHost) {
   return {
@@ -25,6 +25,10 @@ export function createVoiceHooks(getHost = voiceReplyHost) {
         const rawAgent = ctx.agent || ctx.caller?.agent || "";
         const agentId = normalizeAgentId(rawAgent);
         const extracted = extractReplyPayload(reply, ctx.protocol || "");
+        const cfg = host.store.getConfig();
+        const auxiliary = cfg.skipAuxiliaryRequests
+          ? isAuxiliaryRequest(reply, extracted.text, ctx)
+          : false;
 
         host.store.setLastHookDebug({
           rawAgent,
@@ -32,15 +36,16 @@ export function createVoiceHooks(getHost = voiceReplyHost) {
           protocol: ctx.protocol || extracted.protocol,
           model: ctx.model || "",
           hasToolCalls: extracted.hasToolCalls,
+          auxiliary,
           textLength: extracted.text.length,
           replyKeys: reply && typeof reply === "object" ? Object.keys(reply).slice(0, 12) : [typeof reply],
         });
 
-        if (!agentId) return;
-        const cfg = host.store.getConfig();
-        if (!cfg.enabled) return;
-        if (!host.store.shouldSpeakForAgent(agentId)) return;
+        if (!agentId || !cfg.enabled) return;
+        const agent = host.store.getAgent(agentId);
+        if (!agent || !agent.attached) return;
         if (cfg.skipToolOnlyTurns && extracted.hasToolCalls) return;
+        if (auxiliary) return;
 
         const cleaned = cleanTextForSpeech(extracted.text, {
           stripCodeBlocks: cfg.stripCodeBlocks,
@@ -48,13 +53,38 @@ export function createVoiceHooks(getHost = voiceReplyHost) {
           maxChars: cfg.maxChars,
         });
         if (!cleaned || cleaned.length < cfg.minChars) return;
+
+        // Always cache the latest clean reply for this agent so the floating
+        // ball's "Replay" button works even if the window was muted or in background.
+        const source = `gateway:${ctx.protocol || extracted.protocol || "unknown"}`;
+        host.store.setLastReply(agentId, cleaned, source);
+
+        const decision = host.store.evaluateAutoSpeak(agentId);
+        if (!decision.allow) {
+          if (decision.reason === "not_foreground") {
+            host.store.addHistory({
+              agentId,
+              source,
+              status: "skipped",
+              profileName: "后台窗口未自动朗读（可点悬浮球重播）",
+              preview: cleaned.slice(0, 80),
+            });
+          }
+          return;
+        }
         if (!host.store.claimDedupe(agentId, cleaned)) return;
+
+        let textToSpeak = cleaned;
+        if (cfg.multiAgentMode === "queue" && cfg.announceAgentPrefix && agent.label) {
+          const shortName = agent.label.replace(/\s*Desktop$/i, "").trim();
+          textToSpeak = `${shortName}说：${cleaned}`;
+        }
 
         // Fire-and-forget so we never stall Magpie's hook teardown
         host.engine.speak({
           agentId,
-          text: cleaned,
-          source: `gateway:${ctx.protocol || extracted.protocol || "unknown"}`,
+          text: textToSpeak,
+          source,
         }).catch(() => {});
       } catch (err) {
         console.warn(`[magpie-voice-reply] onResponse error: ${err?.message || err}`);

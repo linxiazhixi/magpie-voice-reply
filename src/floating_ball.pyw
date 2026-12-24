@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
 """
-Magpie Voice Reply — Windows floating toggle ball.
+Magpie Voice Reply — Windows floating toggle ball with hover-up Replay button.
 
 Managed directly by the Magpie plugin host (no Windows startup entry needed).
 Features:
   - Per-Monitor DPI aware so positioning stays crisp on 125%/150%/200% displays.
-  - Uses WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST so clicking the
-    ball never steals focus from the active agent window or hides itself.
+  - Uses WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST so hovering or
+    clicking never steals focus from the active agent window or hides itself.
   - Automatically attaches to the bottom-right corner of whichever *checked*
     desktop agent window is currently in the foreground, and hides immediately
-    when switching to an unchecked agent (e.g. unchecked Claude) or other apps.
-  - Left-click toggles speaking on/off for the active agent; dragging adjusts
-    the corner offset and persists it back to Magpie; right-click opens a
-    compact menu to stop playback, switch TTS profiles, or detach the agent.
+    when switching to an unchecked agent or other apps.
+  - Reports the currently active foreground agent back to Magpie so the
+    "only_foreground" multi-agent policy speaks solely for the window in focus.
+  - Hovering the ball smoothly floats a compact "↻ 再读" replay button directly
+    above it so missed or muted replies can be replayed with one click.
 """
 
 import argparse
@@ -20,10 +21,8 @@ import ctypes
 from ctypes import wintypes
 import json
 import os
-import sys
 import threading
 import time
-import urllib.error
 import urllib.request
 import tkinter as tk
 
@@ -98,9 +97,9 @@ def get_screen_bounds():
     return x, y, x + w, y + h
 
 
-def apply_noactivate_style(root):
-    root.update_idletasks()
-    hwnd = user32.GetParent(root.winfo_id()) or root.winfo_id()
+def apply_noactivate_style(win):
+    win.update_idletasks()
+    hwnd = user32.GetParent(win.winfo_id()) or win.winfo_id()
     style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
     new_style = style | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE
     user32.SetWindowLongW(hwnd, GWL_EXSTYLE, new_style)
@@ -114,6 +113,24 @@ def apply_noactivate_style(root):
         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
     )
     return hwnd
+
+
+def draw_rounded_rect(canvas, x1, y1, x2, y2, r, **kwargs):
+    pts = [
+        x1 + r, y1,
+        x2 - r, y1,
+        x2, y1,
+        x2, y1 + r,
+        x2, y2 - r,
+        x2, y2,
+        x2 - r, y2,
+        x1 + r, y2,
+        x1, y2,
+        x1, y2 - r,
+        x1, y1 + r,
+        x1, y1,
+    ]
+    return canvas.create_polygon(pts, smooth=True, **kwargs)
 
 
 class ProcessCache:
@@ -142,18 +159,16 @@ class ProcessCache:
         return name, exe
 
 
-# Built-in matching logic for the 5 desktop agents + custom processHints
-def match_agent_for_window(pid, proc_name, proc_exe, title, agents):
+def match_agent_for_window(pid, proc_name, proc_exe, title, agents, require_attached=True):
     low_name = (proc_name or "").lower()
     low_exe = (proc_exe or "").lower()
     low_title = (title or "").lower()
 
-    # Ignore known helper/background processes
     if any(skip in low_name for skip in ("sandbox", "cua", "crashpad", "updater", "helper")):
         return None
 
     for agent in agents:
-        if not agent.get("attached"):
+        if require_attached and not agent.get("attached"):
             continue
         aid = agent.get("id", "")
         hints = [str(h).lower() for h in agent.get("processHints") or [] if h]
@@ -161,7 +176,6 @@ def match_agent_for_window(pid, proc_name, proc_exe, title, agents):
             if h == low_name or (len(h) >= 4 and h in low_exe):
                 return agent
 
-        # Extra resilient fallbacks for packaged WindowsApps / Electron desktop shells
         if aid == "codex":
             if low_name == "codex.exe" or "openai.codex" in low_exe:
                 return agent
@@ -187,6 +201,9 @@ def match_agent_for_window(pid, proc_name, proc_exe, title, agents):
 
 class FloatingBallApp:
     TRANSPARENT_BG = "#010203"
+    REPLAY_W = 78
+    REPLAY_H = 30
+    REPLAY_GAP = 8
 
     def __init__(self, base_url, token):
         self.base_url = base_url.rstrip("/")
@@ -203,8 +220,22 @@ class FloatingBallApp:
         self.active_rect = None
         self.visible = False
         self.last_geom = None
+        self.ball_x = 0
+        self.ball_y = 0
         self.pulse_step = 0
         self.menu_open = False
+
+        # Foreground reporting throttle
+        self.last_reported_fg = None
+        self.last_fg_report_at = 0.0
+
+        # Hover replay button state
+        self.hover_ball = False
+        self.hover_replay = False
+        self.replay_visible = False
+        self.replay_hide_job = None
+        self.replay_anim_job = None
+        self.replay_flash_until = 0.0
 
         # Drag state
         self.dragging = False
@@ -241,8 +272,36 @@ class FloatingBallApp:
         self.canvas.bind("<ButtonRelease-1>", self.on_release)
         self.canvas.bind("<Button-3>", self.on_right_click)
         self.canvas.bind("<Double-Button-1>", self.on_double_click)
+        self.canvas.bind("<Enter>", self.on_ball_enter)
+        self.canvas.bind("<Leave>", self.on_ball_leave)
+
+        # Hover-up Replay pill window
+        self.replay_win = tk.Toplevel(self.root)
+        self.replay_win.overrideredirect(True)
+        self.replay_win.attributes("-topmost", True)
+        self.replay_win.configure(bg=self.TRANSPARENT_BG)
+        try:
+            self.replay_win.wm_attributes("-transparentcolor", self.TRANSPARENT_BG)
+        except Exception:
+            pass
+        self.replay_win.withdraw()
+
+        self.replay_canvas = tk.Canvas(
+            self.replay_win,
+            width=self.REPLAY_W,
+            height=self.REPLAY_H,
+            bg=self.TRANSPARENT_BG,
+            highlightthickness=0,
+            bd=0,
+            cursor="hand2",
+        )
+        self.replay_canvas.pack(fill="both", expand=True)
+        self.replay_canvas.bind("<Enter>", self.on_replay_enter)
+        self.replay_canvas.bind("<Leave>", self.on_replay_leave)
+        self.replay_canvas.bind("<ButtonRelease-1>", self.on_replay_click)
 
         self.hwnd = apply_noactivate_style(self.root)
+        self.replay_hwnd = apply_noactivate_style(self.replay_win)
 
         self.poller = threading.Thread(target=self.poll_loop, daemon=True)
         self.poller.start()
@@ -290,6 +349,13 @@ class FloatingBallApp:
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def report_foreground(self, agent_id):
+        now = time.monotonic()
+        if agent_id != self.last_reported_fg or (now - self.last_fg_report_at) >= 2.0:
+            self.last_reported_fg = agent_id
+            self.last_fg_report_at = now
+            self.send_async("/api/ball/foreground", {"agentId": agent_id or ""})
+
     def get_snapshot(self):
         with self.state_lock:
             return self.state
@@ -305,6 +371,134 @@ class FloatingBallApp:
         x = max(vx1 + 4, min(x, vx2 - size - 4))
         y = max(vy1 + 4, min(y, vy2 - size - 4))
         return x, y, size
+
+    def compute_replay_target(self):
+        vx1, vy1, vx2, vy2 = get_screen_bounds()
+        rx = self.ball_x + (self.ball_size - self.REPLAY_W) // 2
+        ry = self.ball_y - self.REPLAY_H - self.REPLAY_GAP
+        if ry < vy1 + 4:
+            ry = self.ball_y + self.ball_size + self.REPLAY_GAP
+        rx = max(vx1 + 4, min(rx, vx2 - self.REPLAY_W - 4))
+        ry = max(vy1 + 4, min(ry, vy2 - self.REPLAY_H - 4))
+        return rx, ry
+
+    def draw_replay_pill(self):
+        c = self.replay_canvas
+        c.delete("all")
+        has_reply = bool(self.active_agent and self.active_agent.get("hasLastReply"))
+        flashing = time.monotonic() < self.replay_flash_until
+
+        if flashing:
+            fill = "#0f766e"
+            outline = "#5eead4"
+            fg = "#ecfeff"
+            label = "↻ 播报中"
+        elif has_reply:
+            fill = "#243632" if self.hover_replay else "#1c242b"
+            outline = "#8cd8ba" if self.hover_replay else "#5aa88c"
+            fg = "#ecfeff" if self.hover_replay else "#d6f5e9"
+            label = "↻ 再次朗读"
+        else:
+            fill = "#232730"
+            outline = "#4b5563"
+            fg = "#8b93a5"
+            label = "暂无回复"
+
+        draw_rounded_rect(c, 2, 2, self.REPLAY_W - 2, self.REPLAY_H - 2, 13, fill=fill, outline=outline, width=1.6)
+        c.create_text(
+            self.REPLAY_W / 2,
+            self.REPLAY_H / 2,
+            text=label,
+            fill=fg,
+            font=("Microsoft YaHei UI", 8, "bold"),
+        )
+
+    def show_replay_popup(self):
+        if not self.visible or not self.active_agent or self.dragging or self.menu_open:
+            return
+        self.cancel_replay_hide()
+        self.draw_replay_pill()
+        target_x, target_y = self.compute_replay_target()
+
+        if self.replay_visible:
+            self.replay_win.geometry(f"{self.REPLAY_W}x{self.REPLAY_H}+{target_x}+{target_y}")
+            return
+
+        self.replay_visible = True
+        start_y = target_y + 10
+        self.replay_win.geometry(f"{self.REPLAY_W}x{self.REPLAY_H}+{target_x}+{start_y}")
+        self.replay_win.deiconify()
+        self.replay_hwnd = apply_noactivate_style(self.replay_win)
+
+        # Gentle 3-step float-up animation
+        steps = [target_y + 6, target_y + 2, target_y]
+
+        def animate(i=0):
+            if not self.replay_visible:
+                return
+            if i < len(steps):
+                self.replay_win.geometry(f"{self.REPLAY_W}x{self.REPLAY_H}+{target_x}+{steps[i]}")
+                self.replay_anim_job = self.root.after(22, lambda: animate(i + 1))
+
+        animate(0)
+
+    def cancel_replay_hide(self):
+        if self.replay_hide_job is not None:
+            try:
+                self.root.after_cancel(self.replay_hide_job)
+            except Exception:
+                pass
+            self.replay_hide_job = None
+
+    def schedule_replay_hide(self, delay_ms=360):
+        self.cancel_replay_hide()
+
+        def maybe_hide():
+            self.replay_hide_job = None
+            if not self.hover_ball and not self.hover_replay:
+                self.hide_replay_popup()
+
+        self.replay_hide_job = self.root.after(delay_ms, maybe_hide)
+
+    def hide_replay_popup(self):
+        self.cancel_replay_hide()
+        if self.replay_anim_job is not None:
+            try:
+                self.root.after_cancel(self.replay_anim_job)
+            except Exception:
+                pass
+            self.replay_anim_job = None
+        if self.replay_visible:
+            self.replay_win.withdraw()
+            self.replay_visible = False
+
+    def on_ball_enter(self, _event):
+        self.hover_ball = True
+        self.show_replay_popup()
+
+    def on_ball_leave(self, _event):
+        self.hover_ball = False
+        self.schedule_replay_hide(380)
+
+    def on_replay_enter(self, _event):
+        self.hover_replay = True
+        self.cancel_replay_hide()
+        self.draw_replay_pill()
+
+    def on_replay_leave(self, _event):
+        self.hover_replay = False
+        self.draw_replay_pill()
+        self.schedule_replay_hide(300)
+
+    def on_replay_click(self, _event):
+        if not self.active_agent:
+            return
+        if not self.active_agent.get("hasLastReply"):
+            return
+        aid = self.active_agent["id"]
+        self.replay_flash_until = time.monotonic() + 1.2
+        self.draw_replay_pill()
+        self.send_async("/api/replay", {"agentId": aid, "async": True})
 
     def draw_ball(self, agent, playback, size):
         if size != self.ball_size:
@@ -330,10 +524,8 @@ class FloatingBallApp:
             fill_color = "#232730"
             icon_color = "#8b93a5"
 
-        # Outer circle & badge
         c.create_oval(pad, pad, size - pad, size - pad, fill=fill_color, outline=ring_color, width=2.2)
 
-        # Speaker icon (centered slightly above bottom label)
         cx = size * 0.44
         cy = size * 0.43
         scale = size / 46.0
@@ -348,7 +540,6 @@ class FloatingBallApp:
         c.create_polygon(body, fill=icon_color, outline="")
 
         if is_speaking_enabled:
-            # Sound waves
             w1 = 4.5 * scale
             c.create_arc(
                 cx + 2 * scale, cy - w1, cx + 2 * scale + 2 * w1, cy + w1,
@@ -361,14 +552,12 @@ class FloatingBallApp:
                     start=-52, extent=104, style="arc", outline=ring_color, width=max(1.3, 1.6 * scale)
                 )
         else:
-            # Mute diagonal slash
             c.create_line(
                 cx - 9 * scale, cy + 9 * scale,
                 cx + 11 * scale, cy - 9 * scale,
                 fill="#f07178", width=max(2.0, 2.2 * scale), capstyle="round"
             )
 
-        # Tiny agent code at bottom inside circle
         tag = str(agent.get("shortLabel") or agent.get("id", "")[:3]).upper()[:4]
         font_size = max(7, int(round(7.5 * scale)))
         c.create_text(
@@ -380,16 +569,22 @@ class FloatingBallApp:
         )
 
     def hide(self):
+        self.hide_replay_popup()
         if self.visible:
             self.root.withdraw()
             self.visible = False
             self.last_geom = None
 
     def show_at(self, x, y, size):
+        self.ball_x = x
+        self.ball_y = y
         geom = f"{size}x{size}+{x}+{y}"
         if geom != self.last_geom:
             self.root.geometry(geom)
             self.last_geom = geom
+            if self.replay_visible:
+                rx, ry = self.compute_replay_target()
+                self.replay_win.geometry(f"{self.REPLAY_W}x{self.REPLAY_H}+{rx}+{ry}")
         if not self.visible:
             self.root.deiconify()
             self.hwnd = apply_noactivate_style(self.root)
@@ -421,35 +616,49 @@ class FloatingBallApp:
                     if user32.IsWindowVisible(fg) and not user32.IsIconic(fg):
                         pname, pexe = self.proc_cache.lookup(pid)
                         title = get_window_title(fg) if pname == "applicationframehost.exe" else ""
-                        matched = match_agent_for_window(pid, pname, pexe, title, agents)
+                        # Report whichever desktop agent window is currently focused (even if unchecked)
+                        any_agent = match_agent_for_window(pid, pname, pexe, title, agents, require_attached=False)
+                        self.report_foreground(any_agent["id"] if any_agent else "")
+
+                        matched = any_agent if (any_agent and any_agent.get("attached")) else None
                         if matched:
                             rect = get_window_rect(fg)
                             if rect and (rect[2] - rect[0] > 180) and (rect[3] - rect[1] > 140):
+                                if self.active_agent and self.active_agent.get("id") != matched.get("id"):
+                                    self.hide_replay_popup()
                                 self.active_agent = matched
                                 self.active_rect = rect
                                 x, y, size = self.compute_position(rect, fb_cfg)
                                 self.show_at(x, y, size)
                                 self.pulse_step = (self.pulse_step + 1) % 8
                                 self.draw_ball(matched, playback, size)
+                                if self.replay_visible:
+                                    self.draw_replay_pill()
                                 self.root.after(150, self.tick)
                                 return
+                    else:
+                        self.report_foreground("")
                     self.active_agent = None
                     self.active_rect = None
                     self.hide()
                 elif self.active_agent:
-                    # Keep ball visible while our own right-click menu or widget briefly has focus
                     fresh = next((a for a in agents if a["id"] == self.active_agent["id"]), None)
                     if fresh and fresh.get("attached"):
                         self.active_agent = fresh
+                        self.report_foreground(fresh["id"])
                         self.pulse_step = (self.pulse_step + 1) % 8
                         self.draw_ball(fresh, playback, int(fb_cfg.get("size", 46)))
+                        if self.replay_visible:
+                            self.draw_replay_pill()
                     else:
                         self.hide()
             else:
+                self.report_foreground("")
                 self.hide()
         elif self.active_agent:
             fresh = next((a for a in agents if a["id"] == self.active_agent["id"]), self.active_agent)
             self.active_agent = fresh
+            self.report_foreground(fresh["id"])
             self.pulse_step = (self.pulse_step + 1) % 8
             self.draw_ball(fresh, playback, int(fb_cfg.get("size", 46)))
 
@@ -470,9 +679,12 @@ class FloatingBallApp:
         dy = event.y_root - self.drag_start_y
         if abs(dx) > 5 or abs(dy) > 5:
             self.drag_moved = True
+            self.hide_replay_popup()
         if self.drag_moved:
             nx = self.win_start_x + dx
             ny = self.win_start_y + dy
+            self.ball_x = nx
+            self.ball_y = ny
             geom = f"{self.ball_size}x{self.ball_size}+{nx}+{ny}"
             self.root.geometry(geom)
             self.last_geom = geom
@@ -489,7 +701,6 @@ class FloatingBallApp:
             self.send_async("/api/ball/offset", {"marginRight": margin_r, "marginBottom": margin_b})
             return
 
-        # Normal left-click: toggle speaking for current active agent
         if self.active_agent:
             aid = self.active_agent["id"]
             next_speaking = not bool(self.active_agent.get("speaking"))
@@ -499,23 +710,29 @@ class FloatingBallApp:
             self.send_async("/api/ball/toggle", {"agentId": aid, "speaking": next_speaking})
 
     def on_double_click(self, _event):
-        # Double-click immediately stops any active speech playback
         self.send_async("/api/stop", {})
 
     def on_right_click(self, event):
         if not self.active_agent:
             return
+        self.hide_replay_popup()
         snap = self.get_snapshot() or {}
         agent = self.active_agent
         aid = agent["id"]
         label = agent.get("label") or aid
         speaking = bool(agent.get("speaking"))
+        has_reply = bool(agent.get("hasLastReply"))
         profiles = snap.get("profiles") or []
         active_pid = snap.get("activeProfileId") or ""
 
         menu = tk.Menu(self.root, tearoff=0)
         menu.add_command(label=f"当前窗口：{label}", state="disabled")
         menu.add_separator()
+        menu.add_command(
+            label="↻ 再次朗读上一条回复",
+            state="normal" if has_reply else "disabled",
+            command=lambda: self.send_async("/api/replay", {"agentId": aid, "async": True}),
+        )
         menu.add_command(
             label="关闭此窗口朗读（静音）" if speaking else "开启此窗口朗读",
             command=lambda: self.send_async("/api/ball/toggle", {"agentId": aid, "speaking": not speaking}),

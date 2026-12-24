@@ -61,6 +61,8 @@ export function createVoiceServer({
       config: store.getConfig(),
       configFile: store.configFile,
       playback: engine.getPlaybackStatus(),
+      foreground: store.getForegroundState(),
+      lastReplies: store.getLastRepliesSummary(),
       ball: getBallStatus?.() || { running: false, supported: false, lastError: "" },
       antigravityWatcher: getWatcherStatus?.() || { running: false },
       history: store.getHistory(),
@@ -74,17 +76,23 @@ export function createVoiceServer({
     return {
       shouldExit: !store.hasAnyAttachedAgent(),
       enabled: cfg.enabled,
+      multiAgentMode: cfg.multiAgentMode,
       activeProfileId: cfg.activeProfileId,
       floatingBall: cfg.floatingBall,
       playback: engine.getPlaybackStatus(),
-      agents: cfg.agents.map((a) => ({
-        id: a.id,
-        label: a.label,
-        shortLabel: a.shortLabel,
-        attached: a.attached,
-        speaking: a.speaking,
-        processHints: a.processHints,
-      })),
+      agents: cfg.agents.map((a) => {
+        const last = store.getLastReply(a.id);
+        return {
+          id: a.id,
+          label: a.label,
+          shortLabel: a.shortLabel,
+          attached: a.attached,
+          speaking: a.speaking,
+          hasLastReply: Boolean(last?.text),
+          lastReplyPreview: last?.text ? last.text.slice(0, 60) : "",
+          processHints: a.processHints,
+        };
+      }),
       profiles: cfg.profiles.map((p) => ({
         id: p.id,
         name: p.name,
@@ -151,6 +159,14 @@ export function createVoiceServer({
       return Response.json(buildBallState(), { headers });
     }
 
+    if (url.pathname === "/api/ball/foreground" && request.method === "POST") {
+      if (!hasAnyValidToken(request)) return new Response("Forbidden", { status: 403, headers });
+      const body = await request.json().catch(() => ({}));
+      const raw = typeof body.agentId === "string" ? body.agentId.trim() : "";
+      store.setForegroundAgent(raw ? normalizeAgentId(raw) : "");
+      return Response.json({ ok: true }, { headers });
+    }
+
     if (url.pathname === "/api/ball/offset" && request.method === "POST") {
       if (!hasAnyValidToken(request)) return new Response("Forbidden", { status: 403, headers });
       const body = await request.json().catch(() => ({}));
@@ -210,6 +226,31 @@ export function createVoiceServer({
       if (url.pathname === "/api/stop" && request.method === "POST") {
         engine.stop();
         return Response.json({ ok: true, playback: engine.getPlaybackStatus() }, { headers });
+      }
+
+      if (url.pathname === "/api/replay" && request.method === "POST") {
+        const body = await request.json().catch(() => ({}));
+        const agentId = normalizeAgentId(body.agentId || body.agent || "");
+        const last = agentId ? store.getLastReply(agentId) : null;
+        if (!last || !last.text) {
+          return Response.json({ ok: false, error: "该窗口暂无可重播的回复记录" }, { status: 404, headers });
+        }
+        if (body.async === true) {
+          engine.speak({
+            agentId,
+            text: last.text,
+            source: "replay",
+            force: true,
+          }).catch(() => {});
+          return Response.json({ ok: true, queued: true, preview: last.text.slice(0, 60) }, { headers });
+        }
+        const result = await engine.speak({
+          agentId,
+          text: last.text,
+          source: "replay",
+          force: true,
+        });
+        return Response.json({ ...result, state: buildFullState() }, { headers });
       }
 
       if (url.pathname === "/api/test" && request.method === "POST") {

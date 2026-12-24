@@ -3,7 +3,7 @@ import { appendFileSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from "n
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { cleanTextForSpeech, extractReplyPayload, normalizeAgentId } from "../src/text-extractor.mjs";
+import { cleanTextForSpeech, extractReplyPayload, isAuxiliaryRequest, normalizeAgentId } from "../src/text-extractor.mjs";
 import { createVoiceStore } from "../src/store.mjs";
 import { createVoiceHooks } from "../src/hooks.mjs";
 import { createAntigravityWatcher } from "../src/agy-watcher.mjs";
@@ -84,6 +84,16 @@ describe("text-extractor", () => {
     expect(cleaned).toContain("文档链接");
   });
 
+  test("filters background auxiliary requests without dropping normal chat", () => {
+    expect(isAuxiliaryRequest({}, '{"isNewTopic": false, "title": "Voice Chat"}', {})).toBe(true);
+    expect(isAuxiliaryRequest({}, "Short Title", {
+      request: { max_tokens: 32, system: "Generate a concise title for this conversation." },
+    })).toBe(true);
+    expect(isAuxiliaryRequest({}, "你好，我已经帮你改好了。", {
+      request: { max_tokens: 4096, system: "You are a helpful coding assistant." },
+    })).toBe(false);
+  });
+
   test("normalizes known desktop agent IDs", () => {
     expect(normalizeAgentId("codex")).toBe("codex");
     expect(normalizeAgentId("claude-desktop")).toBe("claude-desktop");
@@ -145,6 +155,13 @@ describe("hooks.onResponse", () => {
     );
     expect(spoken.length).toBe(0);
 
+    // Auxiliary JSON title response from a checked agent should be ignored
+    await hooks.onResponse(
+      { output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: '{"title":"Auto Title"}' }] }] },
+      { agent: "codex", protocol: "responses", success: true }
+    );
+    expect(spoken.length).toBe(0);
+
     // Checked codex tool-only turn should be skipped
     await hooks.onResponse(
       { output: [{ type: "function_call", name: "shell" }] },
@@ -152,7 +169,19 @@ describe("hooks.onResponse", () => {
     );
     expect(spoken.length).toBe(0);
 
-    // Checked codex final text turn should speak
+    // Multi-agent only_foreground policy: both codex & claude-desktop attached,
+    // only foreground window speaks aloud while background window caches lastReply for replay.
+    store.updateAgent("claude-desktop", { attached: true, speaking: true });
+    store.setForegroundAgent("codex");
+
+    await hooks.onResponse(
+      { stop_reason: "end_turn", content: [{ type: "text", text: "后台 Claude 的回复先留档。" }] },
+      { agent: "claude-desktop", protocol: "anthropic", success: true }
+    );
+    expect(spoken.length).toBe(0);
+    expect(store.getLastReply("claude-desktop")?.text).toBe("后台 Claude 的回复先留档。");
+
+    // Checked foreground codex final text turn should speak
     await hooks.onResponse(
       { output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "测试全部通过！" }] }] },
       { agent: "codex", protocol: "responses", success: true }
@@ -164,21 +193,19 @@ describe("hooks.onResponse", () => {
 });
 
 describe("antigravity read-only transcript watcher", () => {
-  test("ignores historical lines and speaks newly appended PLANNER_RESPONSE only", async () => {
+  test("ignores historical lines and handles atomic in-place RUNNING -> DONE rewrites", async () => {
     const dir = makeTempDir();
     const brain = join(dir, "brain");
     const logDir = join(brain, "conv-1", ".system_generated", "logs");
     mkdirSync(logDir, { recursive: true });
     const logFile = join(logDir, "transcript.jsonl");
-    writeFileSync(
-      logFile,
-      JSON.stringify({ type: "PLANNER_RESPONSE", status: "DONE", content: "历史消息不应朗读" }) + "\n",
-      "utf8"
-    );
+    const historyLine = JSON.stringify({ step_index: 5, type: "PLANNER_RESPONSE", status: "DONE", content: "历史消息不应朗读" }) + "\n";
+    writeFileSync(logFile, historyLine, "utf8");
 
     const store = createVoiceStore({ dataDirectory: dir });
     store.updateConfig({ antigravityBrainDir: brain });
     store.updateAgent("antigravity", { attached: true, speaking: true });
+    store.setForegroundAgent("antigravity");
 
     const spoken = [];
     const watcher = createAntigravityWatcher({
@@ -188,35 +215,53 @@ describe("antigravity read-only transcript watcher", () => {
     });
     watcher.sync();
 
-    // Wait briefly — historical line must NOT trigger speech
     await new Promise((r) => setTimeout(r, 120));
     expect(spoken.length).toBe(0);
 
-    // Append a tool-call response (ignored) and a final response (spoken)
-    appendFileSync(
-      logFile,
-      JSON.stringify({ type: "PLANNER_RESPONSE", status: "DONE", tool_calls: [{ name: "read_file" }] }) + "\n" +
-      JSON.stringify({ type: "PLANNER_RESPONSE", status: "DONE", content: "新回复应该立刻朗读。" }) + "\n",
-      "utf8"
-    );
+    // Simulate Antigravity writing a big RUNNING entry first, then rewriting the file smaller as DONE
+    const runningLine = JSON.stringify({
+      step_index: 6,
+      type: "PLANNER_RESPONSE",
+      status: "RUNNING",
+      thinking: "x".repeat(3000),
+      content: "正在生成中",
+    }) + "\n";
+    writeFileSync(logFile, historyLine + runningLine, "utf8");
+    await new Promise((r) => setTimeout(r, 120));
+    expect(spoken.length).toBe(0);
 
-    await new Promise((r) => setTimeout(r, 200));
+    const doneLine = JSON.stringify({
+      step_index: 6,
+      type: "PLANNER_RESPONSE",
+      status: "DONE",
+      content: "整文件重写后依然精准朗读。",
+    }) + "\n";
+    writeFileSync(logFile, historyLine + doneLine, "utf8");
+
+    await new Promise((r) => setTimeout(r, 180));
     watcher.stop();
     expect(spoken.length).toBe(1);
     expect(spoken[0].agentId).toBe("antigravity");
-    expect(spoken[0].text).toBe("新回复应该立刻朗读。");
+    expect(spoken[0].text).toBe("整文件重写后依然精准朗读。");
+    expect(store.getLastReply("antigravity")?.text).toBe("整文件重写后依然精准朗读。");
   });
 });
 
 describe("server API & custom TTS synthesis", () => {
-  test("dashboard server authenticates tokens and syncs ball toggle state", async () => {
+  test("dashboard server authenticates tokens, tracks foreground, and replays muted agent", async () => {
     const dir = makeTempDir();
     const store = createVoiceStore({ dataDirectory: dir });
     store.updateAgent("codex", { attached: true, speaking: true });
+    store.setLastReply("codex", "上次没听清的那句话。", "gateway:responses");
+
+    const replayed = [];
     const engine = {
       stop: () => {},
       getPlaybackStatus: () => ({ speaking: false, agentId: "", queued: 0 }),
-      speak: async () => ({ ok: true }),
+      speak: async (arg) => {
+        replayed.push(arg);
+        return { ok: true };
+      },
     };
     const srv = createVoiceServer({ store, engine, options: { panelPort: 0 } });
     try {
@@ -226,6 +271,15 @@ describe("server API & custom TTS synthesis", () => {
       // Unauthenticated request rejected
       const unauth = await fetch(`http://127.0.0.1:${port}/api/ball/state`);
       expect(unauth.status).toBe(403);
+
+      // Floating ball reports foreground agent
+      const fgRes = await fetch(`http://127.0.0.1:${port}/api/ball/foreground`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${ballToken}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ agentId: "codex" }),
+      });
+      expect(fgRes.status).toBe(200);
+      expect(store.getForegroundState().agentId).toBe("codex");
 
       // Ball toggles codex speaking -> false
       const toggled = await fetch(`http://127.0.0.1:${port}/api/ball/toggle`, {
@@ -239,6 +293,18 @@ describe("server API & custom TTS synthesis", () => {
       expect(toggled.status).toBe(200);
       const ballJson = await toggled.json();
       expect(ballJson.agents.find((a) => a.id === "codex").speaking).toBe(false);
+      expect(ballJson.agents.find((a) => a.id === "codex").hasLastReply).toBe(true);
+
+      // Even while muted, clicking Replay on the hover pill replays the last reply
+      const rep = await fetch(`http://127.0.0.1:${port}/api/replay`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${ballToken}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ agentId: "codex" }),
+      });
+      expect(rep.status).toBe(200);
+      expect(replayed.length).toBe(1);
+      expect(replayed[0].force).toBe(true);
+      expect(replayed[0].text).toBe("上次没听清的那句话。");
 
       // Dashboard reads the synced state
       const dash = await fetch(`http://127.0.0.1:${port}/api/state`, {
@@ -247,6 +313,7 @@ describe("server API & custom TTS synthesis", () => {
       expect(dash.status).toBe(200);
       const dashJson = await dash.json();
       expect(dashJson.config.agents.find((a) => a.id === "codex").speaking).toBe(false);
+      expect(dashJson.lastReplies.codex.hasReply).toBe(true);
     } finally {
       srv.close();
     }

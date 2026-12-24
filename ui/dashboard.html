@@ -187,6 +187,7 @@
       <div class="badges">
         <span class="badge" id="badge-playback"><span class="dot"></span>待命中</span>
         <span class="badge" id="badge-ball"><span class="dot"></span>悬浮球未激活</span>
+        <span class="badge" id="badge-fg"><span class="dot"></span>当前前台：无</span>
         <span class="badge" id="badge-agy"><span class="dot"></span>Antigravity 日志监听：关闭</span>
       </div>
     </div>
@@ -218,6 +219,7 @@
             <th>当前朗读开关（与悬浮球同步）</th>
             <th>指定 TTS 模型</th>
             <th>专属音色 ID（可选，留空用默认）</th>
+            <th>操作</th>
           </tr>
         </thead>
         <tbody id="agents-tbody"></tbody>
@@ -411,12 +413,22 @@
     <div class="card">
       <div class="card-head">
         <div>
-          <h2>4. 朗读清洗与触发策略</h2>
-          <p class="sub">避免模型朗读大段代码、文件路径或纯工具调用中间过程。</p>
+          <h2>4. 多 Agent 策略与朗读过滤</h2>
+          <p class="sub">多窗口并行时不抢麦、不混乱；后台窗口回复也会自动留档，切过去悬停悬浮球点「↻ 再次朗读」即可补听。</p>
         </div>
       </div>
       <div class="option-stack">
-        <label class="switch"><input type="checkbox" id="chk-interrupt"><span>新回复到来时打断上一条语音</span></label>
+        <div class="field">
+          <label for="sel-multi-mode">多个 Agent 同时回复时的策略</label>
+          <select id="sel-multi-mode">
+            <option value="only_foreground">仅朗读当前前台窗口（推荐，后台静默留档）</option>
+            <option value="queue">排队依次朗读（不打断、按先后顺序念完）</option>
+            <option value="interrupt">新回复打断旧回复</option>
+          </select>
+        </div>
+        <label class="switch"><input type="checkbox" id="chk-announce-prefix"><span>排队模式下播报前加 Agent 名称（如「Codex 说：…」）</span></label>
+        <label class="switch"><input type="checkbox" id="chk-skip-aux"><span>自动过滤后台辅助请求（标题生成 / 建议 / 预热等）</span></label>
+        <label class="switch"><input type="checkbox" id="chk-interrupt"><span>同一前台窗口内新回复打断上一条语音</span></label>
         <label class="switch"><input type="checkbox" id="chk-skip-tools"><span>跳过纯工具调用轮次（仅读面向人的文字）</span></label>
         <label class="switch"><input type="checkbox" id="chk-strip-code"><span>自动忽略代码块与 Markdown 表格分隔符</span></label>
         <label class="switch"><input type="checkbox" id="chk-strip-urls"><span>自动忽略 URL 链接与本地文件路径</span></label>
@@ -517,6 +529,19 @@
     } else {
       bBall.className = "badge";
       bBall.append(d2, "悬浮球待机（勾选任意 Agent 自动启动）");
+    }
+
+    const fg = state.foreground || {};
+    const bFg = $("badge-fg");
+    bFg.innerHTML = "";
+    const dFg = document.createElement("span"); dFg.className = "dot";
+    if (fg.fresh && fg.agentId) {
+      const a = state.config.agents.find((x) => x.id === fg.agentId);
+      bFg.className = "badge ok";
+      bFg.append(dFg, `当前前台：${a ? a.label : fg.agentId}`);
+    } else {
+      bFg.className = "badge";
+      bFg.append(dFg, "当前前台：非目标桌面端");
     }
 
     const agy = state.antigravityWatcher || {};
@@ -639,7 +664,31 @@
       });
       tdVoice.append(inp);
 
-      tr.append(tdAttach, tdName, tdSpeak, tdProf, tdVoice);
+      // Col 6: Replay last reply button
+      const tdReplay = document.createElement("td");
+      const lastInfo = (state.lastReplies || {})[agent.id];
+      const btnReplay = document.createElement("button");
+      btnReplay.type = "button";
+      btnReplay.className = "sm";
+      btnReplay.textContent = "↻ 重播";
+      btnReplay.disabled = !lastInfo?.hasReply;
+      btnReplay.title = lastInfo?.preview ? `重播：${lastInfo.preview}` : "暂无最近回复";
+      btnReplay.addEventListener("click", async () => {
+        btnReplay.disabled = true;
+        try {
+          const res = await api("/api/replay", { method: "POST", body: { agentId: agent.id } });
+          if (res.state) state = res.state;
+          renderAll(false);
+          showToast(res.ok ? `已重播 ${agent.label} 最近回复` : `重播失败：${res.error || ""}`, !res.ok);
+        } catch (err) {
+          showToast(err.message, true);
+        } finally {
+          btnReplay.disabled = !((state.lastReplies || {})[agent.id]?.hasReply);
+        }
+      });
+      tdReplay.append(btnReplay);
+
+      tr.append(tdAttach, tdName, tdSpeak, tdProf, tdVoice, tdReplay);
       tbody.append(tr);
     }
   }
@@ -830,6 +879,9 @@
     $("num-ball-size").value = cfg.floatingBall?.size ?? 46;
     $("num-ball-mr").value = cfg.floatingBall?.marginRight ?? 24;
     $("num-ball-mb").value = cfg.floatingBall?.marginBottom ?? 78;
+    $("sel-multi-mode").value = cfg.multiAgentMode || "only_foreground";
+    $("chk-announce-prefix").checked = Boolean(cfg.announceAgentPrefix);
+    $("chk-skip-aux").checked = cfg.skipAuxiliaryRequests !== false;
     $("chk-interrupt").checked = Boolean(cfg.interruptPrevious);
     $("chk-skip-tools").checked = Boolean(cfg.skipToolOnlyTurns);
     $("chk-strip-code").checked = Boolean(cfg.stripCodeBlocks);
@@ -854,7 +906,10 @@
         const head = document.createElement("div");
         head.className = "hist-head";
         const left = document.createElement("span");
-        const statusText = h.status === "ok" ? "成功" : h.status === "fallback" ? "已自动降级" : "失败";
+        const statusText = h.status === "ok" ? "成功"
+          : h.status === "fallback" ? "已自动降级"
+          : h.status === "skipped" ? "后台留档"
+          : "失败";
         left.textContent = `[${statusText}] ${h.agentId} · ${h.profileName || h.profileId || ""} (${h.voice || "默认"}) · ${h.source || ""}`;
         const right = document.createElement("span");
         right.textContent = formatTime(h.at);
@@ -887,7 +942,7 @@
     if (state.lastHookDebug) {
       const d = state.lastHookDebug;
       dbg.hidden = false;
-      dbg.textContent = `最近网关 Hook：${formatTime(d.at)} · rawAgent=${d.rawAgent || "-"} -> ${d.agentId || "-"} · protocol=${d.protocol || "-"} · model=${d.model || "-"} · textLen=${d.textLength} · toolCalls=${d.hasToolCalls}`;
+      dbg.textContent = `最近网关 Hook：${formatTime(d.at)} · rawAgent=${d.rawAgent || "-"} -> ${d.agentId || "-"} · protocol=${d.protocol || "-"} · model=${d.model || "-"} · textLen=${d.textLength} · toolCalls=${d.hasToolCalls} · aux=${Boolean(d.auxiliary)}`;
     } else {
       dbg.hidden = true;
     }
@@ -1030,6 +1085,9 @@
       state = await api("/api/config", {
         method: "PUT",
         body: {
+          multiAgentMode: $("sel-multi-mode").value,
+          announceAgentPrefix: $("chk-announce-prefix").checked,
+          skipAuxiliaryRequests: $("chk-skip-aux").checked,
           interruptPrevious: $("chk-interrupt").checked,
           skipToolOnlyTurns: $("chk-skip-tools").checked,
           stripCodeBlocks: $("chk-strip-code").checked,
@@ -1049,7 +1107,8 @@
   }
 
   $("btn-save-behavior").addEventListener("click", () => saveBehavior(false));
-  for (const id of ["chk-ball-enabled", "chk-interrupt", "chk-skip-tools", "chk-strip-code", "chk-strip-urls"]) {
+  $("sel-multi-mode").addEventListener("change", () => saveBehavior(false));
+  for (const id of ["chk-ball-enabled", "chk-announce-prefix", "chk-skip-aux", "chk-interrupt", "chk-skip-tools", "chk-strip-code", "chk-strip-urls"]) {
     $(id).addEventListener("change", () => saveBehavior(false));
   }
   for (const id of ["num-ball-size", "num-ball-mr", "num-ball-mb", "num-max-chars"]) {
@@ -1109,10 +1168,12 @@
       const fresh = await api("/api/state");
       const prevAgents = JSON.stringify(state?.config?.agents || []);
       const nextAgents = JSON.stringify(fresh?.config?.agents || []);
+      const prevReplies = JSON.stringify(state?.lastReplies || {});
+      const nextReplies = JSON.stringify(fresh?.lastReplies || {});
       state = fresh;
       updateBadges();
       renderHistory();
-      if (prevAgents !== nextAgents && document.activeElement?.tagName !== "INPUT" && document.activeElement?.tagName !== "SELECT") {
+      if ((prevAgents !== nextAgents || prevReplies !== nextReplies) && document.activeElement?.tagName !== "INPUT" && document.activeElement?.tagName !== "SELECT") {
         renderAgents();
       }
       if (!editorDirty && document.activeElement?.tagName !== "INPUT") {

@@ -514,7 +514,8 @@ export function createVoiceEngine({ store, onStateChange } = {}) {
     }
 
     const cfg = store.getConfig();
-    if (cfg.interruptPrevious) {
+    const shouldInterrupt = force || cfg.multiAgentMode === "interrupt" || (cfg.multiAgentMode === "only_foreground" && cfg.interruptPrevious);
+    if (shouldInterrupt) {
       // Drop pending older items and stop current playback immediately
       for (const item of queue) item.resolve?.({ ok: false, aborted: true });
       queue = [];

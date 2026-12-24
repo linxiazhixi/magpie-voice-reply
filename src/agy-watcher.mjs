@@ -1,14 +1,17 @@
-// Read-only incremental tail watcher for Antigravity Desktop's native session
-// transcript.jsonl files. Only runs while Antigravity is attached in plugin
-// settings; never writes to Antigravity files and never replays historical turns.
+// Read-only tail watcher for Antigravity Desktop's native session transcript.jsonl.
+// Tracks monotonic `step_index` over the last 64 KB whenever a file's mtime/size
+// changes, so in-place updates or atomic rewrites by Antigravity never break offsets
+// or drop long replies with thinking blocks. Never writes to Antigravity files.
 
 import { openSync, readSync, closeSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { cleanTextForSpeech } from "./text-extractor.mjs";
 
-export function createAntigravityWatcher({ store, engine, pollMs = 900 } = {}) {
-  const offsets = new Map(); // filePath -> byte offset
-  const remainders = new Map(); // filePath -> partial trailing line
+const TAIL_BYTES = 64 * 1024;
+
+export function createAntigravityWatcher({ store, engine, pollMs = 700 } = {}) {
+  // filePath -> { size, mtimeMs, maxStepIndex }
+  const tracked = new Map();
   let timer = null;
   let initialized = false;
 
@@ -33,28 +36,10 @@ export function createAntigravityWatcher({ store, engine, pollMs = 900 } = {}) {
     return files;
   }
 
-  function readIncremental(filePath, size) {
-    const prev = offsets.get(filePath);
-    if (prev === undefined) {
-      // Newly discovered file: if already initialized, start from 0 for brand-new
-      // small sessions; during startup snapshot, jump to end so we never replay old chats.
-      if (!initialized || size > 4096) {
-        offsets.set(filePath, size);
-        remainders.set(filePath, "");
-        return [];
-      }
-      offsets.set(filePath, 0);
-      remainders.set(filePath, "");
-    }
-    const start = offsets.get(filePath) || 0;
-    if (size < start) {
-      offsets.set(filePath, size);
-      remainders.set(filePath, "");
-      return [];
-    }
-    if (size === start) return [];
-
-    const toRead = Math.min(size - start, 256 * 1024);
+  function readTailRecords(filePath, size) {
+    if (size <= 0) return [];
+    const start = Math.max(0, size - TAIL_BYTES);
+    const toRead = size - start;
     const buf = Buffer.allocUnsafe(toRead);
     let bytesRead = 0;
     let fd;
@@ -68,38 +53,99 @@ export function createAntigravityWatcher({ store, engine, pollMs = 900 } = {}) {
         try { closeSync(fd); } catch {}
       }
     }
-    offsets.set(filePath, start + bytesRead);
-    const combined = (remainders.get(filePath) || "") + buf.subarray(0, bytesRead).toString("utf8");
-    const lines = combined.split(/\r?\n/);
-    remainders.set(filePath, lines.pop() || "");
-    return lines.filter((l) => l.trim().length > 0);
+    const text = buf.subarray(0, bytesRead).toString("utf8");
+    const lines = text.split(/\r?\n/);
+    // If we sliced into the middle of the file, drop the likely-partial first line
+    if (start > 0 && lines.length > 0) {
+      lines.shift();
+    }
+    const records = [];
+    for (const line of lines) {
+      const s = line.trim();
+      if (!s) continue;
+      try {
+        const obj = JSON.parse(s);
+        if (obj && typeof obj === "object") records.push(obj);
+      } catch {
+        // Ignore partial trailing line while being written
+      }
+    }
+    return records;
   }
 
-  function handleTranscriptLine(line) {
-    let record;
-    try {
-      record = JSON.parse(line);
-    } catch {
+  function processFile(file) {
+    const prev = tracked.get(file.path);
+    if (prev && prev.size === file.size && prev.mtimeMs === file.mtimeMs) {
       return;
     }
-    if (!record || record.type !== "PLANNER_RESPONSE" || record.status !== "DONE") return;
-    const cfg = store.getConfig();
-    const hasTools = Array.isArray(record.tool_calls) && record.tool_calls.length > 0;
-    if (cfg.skipToolOnlyTurns && hasTools) return;
-    if (typeof record.content !== "string" || !record.content.trim()) return;
 
-    const cleaned = cleanTextForSpeech(record.content, {
-      stripCodeBlocks: cfg.stripCodeBlocks,
-      stripUrls: cfg.stripUrls,
-      maxChars: cfg.maxChars,
-    });
-    if (!cleaned || cleaned.length < cfg.minChars) return;
-    if (!store.shouldSpeakForAgent("antigravity")) return;
-    if (!store.claimDedupe("antigravity", cleaned)) return;
+    const records = readTailRecords(file.path, file.size);
+    let maxStep = prev ? prev.maxStepIndex : -1;
+
+    // On initial snapshot (startup) we only record existing step_index values
+    // and never replay historical messages.
+    if (!initialized && !prev) {
+      for (const r of records) {
+        if (Number.isSafeInteger(r.step_index) && r.step_index > maxStep) {
+          maxStep = r.step_index;
+        }
+      }
+      tracked.set(file.path, { size: file.size, mtimeMs: file.mtimeMs, maxStepIndex: maxStep });
+      return;
+    }
+
+    const cfg = store.getConfig();
+    const freshReplies = [];
+
+    for (const r of records) {
+      const idx = Number.isSafeInteger(r.step_index) ? r.step_index : -1;
+      if (idx <= maxStep) continue;
+
+      // Only advance maxStep past completed steps so a RUNNING step will be
+      // picked up once Antigravity flips its status to DONE.
+      if (r.status === "DONE") {
+        maxStep = idx;
+      }
+
+      if (r.type !== "PLANNER_RESPONSE" || r.status !== "DONE") continue;
+      const hasTools = Array.isArray(r.tool_calls) && r.tool_calls.length > 0;
+      if (cfg.skipToolOnlyTurns && hasTools) continue;
+      if (typeof r.content !== "string" || !r.content.trim()) continue;
+
+      const cleaned = cleanTextForSpeech(r.content, {
+        stripCodeBlocks: cfg.stripCodeBlocks,
+        stripUrls: cfg.stripUrls,
+        maxChars: cfg.maxChars,
+      });
+      if (!cleaned || cleaned.length < cfg.minChars) continue;
+      freshReplies.push(cleaned);
+    }
+
+    tracked.set(file.path, { size: file.size, mtimeMs: file.mtimeMs, maxStepIndex: maxStep });
+
+    if (freshReplies.length === 0) return;
+    // Speak the newest completed reply from this scan
+    const latest = freshReplies[freshReplies.length - 1];
+    store.setLastReply("antigravity", latest, "antigravity-log");
+
+    const decision = store.evaluateAutoSpeak("antigravity");
+    if (!decision.allow) {
+      if (decision.reason === "not_foreground") {
+        store.addHistory({
+          agentId: "antigravity",
+          source: "antigravity-log",
+          status: "skipped",
+          profileName: "后台窗口未自动朗读（可点悬浮球重播）",
+          preview: latest.slice(0, 80),
+        });
+      }
+      return;
+    }
+    if (!store.claimDedupe("antigravity", latest)) return;
 
     engine.speak({
       agentId: "antigravity",
-      text: cleaned,
+      text: latest,
       source: "antigravity-log",
     }).catch(() => {});
   }
@@ -115,15 +161,10 @@ export function createAntigravityWatcher({ store, engine, pollMs = 900 } = {}) {
     const seen = new Set();
     for (const f of files) {
       seen.add(f.path);
-      const newLines = readIncremental(f.path, f.size);
-      for (const line of newLines) handleTranscriptLine(line);
+      processFile(f);
     }
-    // Clean up deleted sessions from offset map
-    for (const key of offsets.keys()) {
-      if (!seen.has(key)) {
-        offsets.delete(key);
-        remainders.delete(key);
-      }
+    for (const key of tracked.keys()) {
+      if (!seen.has(key)) tracked.delete(key);
     }
     initialized = true;
   }
@@ -131,8 +172,7 @@ export function createAntigravityWatcher({ store, engine, pollMs = 900 } = {}) {
   function start() {
     if (timer) return;
     initialized = false;
-    offsets.clear();
-    remainders.clear();
+    tracked.clear();
     scanOnce();
     timer = setInterval(scanOnce, pollMs);
     timer.unref?.();
@@ -144,8 +184,7 @@ export function createAntigravityWatcher({ store, engine, pollMs = 900 } = {}) {
       timer = null;
     }
     initialized = false;
-    offsets.clear();
-    remainders.clear();
+    tracked.clear();
   }
 
   function sync() {

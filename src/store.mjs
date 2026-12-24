@@ -106,8 +106,11 @@ export function createDefaultConfig() {
     activeProfileId: "fish-free",
     fallbackProfileId: "edge-free",
     autoFallback: true,
+    multiAgentMode: "only_foreground", // "only_foreground" | "queue" | "interrupt"
+    announceAgentPrefix: false,
     interruptPrevious: true,
     skipToolOnlyTurns: true,
+    skipAuxiliaryRequests: true,
     stripCodeBlocks: true,
     stripUrls: true,
     maxChars: 240,
@@ -237,14 +240,20 @@ export function mergeWithDefaults(raw) {
   const maxChars = Number.isInteger(Number(raw.maxChars)) ? Math.min(2000, Math.max(20, Number(raw.maxChars))) : def.maxChars;
   const minChars = Number.isInteger(Number(raw.minChars)) ? Math.min(50, Math.max(1, Number(raw.minChars))) : def.minChars;
 
+  const validMultiModes = ["only_foreground", "queue", "interrupt"];
+  const multiAgentMode = validMultiModes.includes(raw.multiAgentMode) ? raw.multiAgentMode : def.multiAgentMode;
+
   return {
     version: 1,
     enabled: raw.enabled !== undefined ? Boolean(raw.enabled) : def.enabled,
     activeProfileId,
     fallbackProfileId,
     autoFallback: raw.autoFallback !== undefined ? Boolean(raw.autoFallback) : def.autoFallback,
+    multiAgentMode,
+    announceAgentPrefix: raw.announceAgentPrefix !== undefined ? Boolean(raw.announceAgentPrefix) : def.announceAgentPrefix,
     interruptPrevious: raw.interruptPrevious !== undefined ? Boolean(raw.interruptPrevious) : def.interruptPrevious,
     skipToolOnlyTurns: raw.skipToolOnlyTurns !== undefined ? Boolean(raw.skipToolOnlyTurns) : def.skipToolOnlyTurns,
+    skipAuxiliaryRequests: raw.skipAuxiliaryRequests !== undefined ? Boolean(raw.skipAuxiliaryRequests) : def.skipAuxiliaryRequests,
     stripCodeBlocks: raw.stripCodeBlocks !== undefined ? Boolean(raw.stripCodeBlocks) : def.stripCodeBlocks,
     stripUrls: raw.stripUrls !== undefined ? Boolean(raw.stripUrls) : def.stripUrls,
     maxChars,
@@ -271,6 +280,9 @@ export function createVoiceStore({ dataDirectory, onChange } = {}) {
   let config = loadInitial();
   const history = []; // in-memory only (max 30 items, never grows on disk)
   const dedupeCache = new Map(); // key -> timestamp
+  const lastReplies = new Map(); // agentId -> { text, at, source }
+  let foregroundAgentId = "";
+  let foregroundUpdatedAt = 0;
   let lastHookDebug = null;
 
   function loadInitial() {
@@ -314,6 +326,73 @@ export function createVoiceStore({ dataDirectory, onChange } = {}) {
     if (!config.enabled) return false;
     const agent = getAgent(agentId);
     return Boolean(agent && agent.attached && agent.speaking);
+  }
+
+  function setForegroundAgent(agentId) {
+    foregroundAgentId = typeof agentId === "string" ? agentId.trim() : "";
+    foregroundUpdatedAt = Date.now();
+  }
+
+  function getForegroundState() {
+    const fresh = foregroundUpdatedAt > 0 && (Date.now() - foregroundUpdatedAt) <= 6000;
+    return {
+      agentId: fresh ? foregroundAgentId : "",
+      fresh,
+      updatedAt: foregroundUpdatedAt,
+    };
+  }
+
+  /**
+   * Decide whether an incoming automatic reply from agentId should speak aloud,
+   * respecting per-agent toggles and the multi-agent concurrency policy.
+   */
+  function evaluateAutoSpeak(agentId) {
+    if (!config.enabled) return { allow: false, reason: "plugin_disabled" };
+    const agent = getAgent(agentId);
+    if (!agent || !agent.attached) return { allow: false, reason: "agent_unchecked" };
+    if (!agent.speaking) return { allow: false, reason: "agent_muted" };
+
+    if (config.multiAgentMode === "only_foreground") {
+      const fg = getForegroundState();
+      if (fg.fresh) {
+        if (fg.agentId !== agentId) {
+          return { allow: false, reason: "not_foreground", foregroundAgentId: fg.agentId };
+        }
+      } else {
+        // Fallback when floating ball heartbeat isn't running (e.g. non-Windows or ball off):
+        // allow if only one attached agent is currently unmuted.
+        const activeCount = config.agents.filter((a) => a.attached && a.speaking).length;
+        if (activeCount > 1) {
+          return { allow: false, reason: "foreground_unknown" };
+        }
+      }
+    }
+    return { allow: true, reason: "ok" };
+  }
+
+  function setLastReply(agentId, text, source = "") {
+    if (!agentId || !text) return;
+    lastReplies.set(agentId, {
+      text: String(text),
+      at: Date.now(),
+      source: String(source || ""),
+    });
+  }
+
+  function getLastReply(agentId) {
+    return lastReplies.get(agentId) || null;
+  }
+
+  function getLastRepliesSummary() {
+    const out = {};
+    for (const [id, item] of lastReplies.entries()) {
+      out[id] = {
+        hasReply: Boolean(item.text),
+        at: item.at,
+        preview: item.text.slice(0, 60),
+      };
+    }
+    return out;
   }
 
   function hasAnyAttachedAgent() {
@@ -392,6 +471,12 @@ export function createVoiceStore({ dataDirectory, onChange } = {}) {
     updateAgent,
     getAgent,
     shouldSpeakForAgent,
+    setForegroundAgent,
+    getForegroundState,
+    evaluateAutoSpeak,
+    setLastReply,
+    getLastReply,
+    getLastRepliesSummary,
     hasAnyAttachedAgent,
     resolveProfileForAgent,
     resolveFallbackProfile,
