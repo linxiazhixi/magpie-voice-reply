@@ -475,7 +475,7 @@
       <div class="card-head">
         <div>
           <h2>3. 窗口悬浮球设置</h2>
-          <p class="sub">完全由 Magpie 插件自动托管（无需开机自启）。按住悬浮球可拖到任意位置，每个 Agent 独立记忆、拖到哪停在哪；下方边距仅作为未单独拖动时的默认初始位置。</p>
+          <p class="sub">完全由 Magpie 插件自动托管。拖到输入框附近时会自动吸附跟随（输入框从页面中间移到底部时悬浮球会同步跟随），拖到其他区域则按该 Agent 独立停放。</p>
         </div>
       </div>
       <div class="option-stack">
@@ -512,7 +512,8 @@
           </select>
         </div>
         <label class="switch"><input type="checkbox" id="chk-announce-prefix"><span>排队模式下播报前加 Agent 名称（如「Codex 说：…」）</span></label>
-        <label class="switch"><input type="checkbox" id="chk-skip-aux"><span>自动过滤后台辅助请求（标题生成 / 建议 / 预热等）</span></label>
+        <label class="switch"><input type="checkbox" id="chk-stop-on-new-msg"><span>发送新消息时自动停止当前朗读</span></label>
+        <label class="switch"><input type="checkbox" id="chk-skip-aux"><span>自动过滤后台辅助请求（标题/分支生成、输入框预测、压缩摘要等）</span></label>
         <label class="switch"><input type="checkbox" id="chk-interrupt"><span>同一前台窗口内新回复打断上一条语音</span></label>
         <label class="switch"><input type="checkbox" id="chk-skip-tools"><span>跳过纯工具调用轮次（仅读面向人的文字）</span></label>
         <label class="switch"><input type="checkbox" id="chk-strip-code"><span>自动忽略代码块与 Markdown 表格分隔符</span></label>
@@ -910,8 +911,10 @@
         const btnResetPos = document.createElement("button");
         btnResetPos.type = "button";
         btnResetPos.className = "sm";
-        btnResetPos.textContent = "复位球";
-        btnResetPos.title = `当前已单独定位 (${agent.ballPosition.anchor}: ${agent.ballPosition.offsetX}, ${agent.ballPosition.offsetY})，点击恢复默认位置`;
+        btnResetPos.textContent = agent.ballPosition.mode === "input" ? "解绑输入框" : "复位球";
+        btnResetPos.title = agent.ballPosition.mode === "input"
+          ? `当前吸附输入框 (${agent.ballPosition.side}: ${agent.ballPosition.offsetX}, ${agent.ballPosition.offsetY})，点击恢复默认位置`
+          : `当前已单独定位 (${agent.ballPosition.anchor}: ${agent.ballPosition.offsetX}, ${agent.ballPosition.offsetY})，点击恢复默认位置`;
         btnResetPos.addEventListener("click", async () => {
           try {
             state = await api(`/api/agents/${encodeURIComponent(agent.id)}`, {
@@ -1232,6 +1235,7 @@
     $("num-ball-mb").value = cfg.floatingBall?.marginBottom ?? 78;
     $("sel-multi-mode").value = cfg.multiAgentMode || "only_foreground";
     $("chk-announce-prefix").checked = Boolean(cfg.announceAgentPrefix);
+    $("chk-stop-on-new-msg").checked = cfg.stopOnNewMessage !== false;
     $("chk-skip-aux").checked = cfg.skipAuxiliaryRequests !== false;
     $("chk-interrupt").checked = Boolean(cfg.interruptPrevious);
     $("chk-skip-tools").checked = Boolean(cfg.skipToolOnlyTurns);
@@ -1540,6 +1544,7 @@
         body: {
           multiAgentMode: $("sel-multi-mode").value,
           announceAgentPrefix: $("chk-announce-prefix").checked,
+          stopOnNewMessage: $("chk-stop-on-new-msg").checked,
           skipAuxiliaryRequests: $("chk-skip-aux").checked,
           interruptPrevious: $("chk-interrupt").checked,
           skipToolOnlyTurns: $("chk-skip-tools").checked,
@@ -1571,7 +1576,7 @@
     }
   });
   $("sel-multi-mode").addEventListener("change", () => saveBehavior(false));
-  for (const id of ["chk-ball-enabled", "chk-announce-prefix", "chk-skip-aux", "chk-interrupt", "chk-skip-tools", "chk-strip-code", "chk-strip-urls"]) {
+  for (const id of ["chk-ball-enabled", "chk-announce-prefix", "chk-stop-on-new-msg", "chk-skip-aux", "chk-interrupt", "chk-skip-tools", "chk-strip-code", "chk-strip-urls"]) {
     $(id).addEventListener("change", () => saveBehavior(false));
   }
   for (const id of ["num-ball-size", "num-ball-mr", "num-ball-mb", "num-max-chars"]) {

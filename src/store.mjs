@@ -115,6 +115,7 @@ export function createDefaultConfig() {
     autoFallback: true,
     multiAgentMode: "only_foreground", // "only_foreground" | "queue" | "interrupt"
     announceAgentPrefix: false,
+    stopOnNewMessage: true,
     interruptPrevious: true,
     skipToolOnlyTurns: true,
     skipAuxiliaryRequests: true,
@@ -139,10 +140,10 @@ function isObject(v) {
 }
 
 const VALID_BALL_ANCHORS = ["tl", "tr", "bl", "br"];
+const VALID_INPUT_SIDES = ["right", "left", "top", "bottom"];
 
-export function sanitizeBallPosition(raw) {
+function sanitizeWindowAnchor(raw) {
   if (!isObject(raw)) return null;
-  // Backward compatibility if only marginRight / marginBottom is provided
   if (
     raw.anchor === undefined
     && Number.isFinite(Number(raw.marginRight))
@@ -163,6 +164,30 @@ export function sanitizeBallPosition(raw) {
     anchor,
     offsetX: Math.min(4000, Math.max(-4000, Math.round(ox))),
     offsetY: Math.min(4000, Math.max(-4000, Math.round(oy))),
+  };
+}
+
+export function sanitizeBallPosition(raw) {
+  if (!isObject(raw)) return null;
+  if (raw.mode === "input") {
+    const side = VALID_INPUT_SIDES.includes(raw.side) ? raw.side : "right";
+    const ox = Number(raw.offsetX);
+    const oy = Number(raw.offsetY);
+    if (!Number.isFinite(ox) || !Number.isFinite(oy)) return null;
+    const fallback = sanitizeWindowAnchor(raw.fallback);
+    return {
+      mode: "input",
+      side,
+      offsetX: Math.min(800, Math.max(-800, Math.round(ox))),
+      offsetY: Math.min(800, Math.max(-800, Math.round(oy))),
+      ...(fallback ? { fallback } : {}),
+    };
+  }
+  const winPos = sanitizeWindowAnchor(raw);
+  if (!winPos) return null;
+  return {
+    mode: "window",
+    ...winPos,
   };
 }
 
@@ -307,6 +332,7 @@ export function mergeWithDefaults(raw) {
     autoFallback: raw.autoFallback !== undefined ? Boolean(raw.autoFallback) : def.autoFallback,
     multiAgentMode,
     announceAgentPrefix: raw.announceAgentPrefix !== undefined ? Boolean(raw.announceAgentPrefix) : def.announceAgentPrefix,
+    stopOnNewMessage: raw.stopOnNewMessage !== undefined ? Boolean(raw.stopOnNewMessage) : def.stopOnNewMessage,
     interruptPrevious: raw.interruptPrevious !== undefined ? Boolean(raw.interruptPrevious) : def.interruptPrevious,
     skipToolOnlyTurns: raw.skipToolOnlyTurns !== undefined ? Boolean(raw.skipToolOnlyTurns) : def.skipToolOnlyTurns,
     skipAuxiliaryRequests: raw.skipAuxiliaryRequests !== undefined ? Boolean(raw.skipAuxiliaryRequests) : def.skipAuxiliaryRequests,

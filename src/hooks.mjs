@@ -3,15 +3,43 @@
 // never mutates the request or response sent to the agent).
 
 import { voiceReplyHost } from "./plugin-host.mjs";
-import { cleanTextForSpeech, extractReplyPayload, isAuxiliaryRequest, normalizeAgentId } from "./text-extractor.mjs";
+import {
+  cleanTextForSpeech,
+  extractReplyPayload,
+  isAuxiliaryRequest,
+  isAuxiliaryRequestBody,
+  isRealUserMessageRequest,
+  normalizeAgentId,
+} from "./text-extractor.mjs";
 
 export function createVoiceHooks(getHost = voiceReplyHost) {
   return {
     // Magpie requires magpie.hooks to export onRequest so the hook participates
     // in the request run and receives the decoded reply in onResponse.
-    // Returning undefined keeps the original request bytes untouched with zero overhead.
-    async onRequest(_body, ctx = {}) {
+    // We inspect the request read-only here (storing auxiliary flags in ctx.state
+    // and optionally stopping ongoing TTS when the user sends a new prompt),
+    // while returning undefined so original request bytes stay untouched.
+    async onRequest(body, ctx = {}) {
       try {
+        ctx.state ||= {};
+        const isAux = isAuxiliaryRequestBody(body);
+        ctx.state.isAuxRequest = isAux;
+
+        if (!isAux) {
+          const host = getHost({}, ctx.options || {});
+          const cfg = host?.store?.getConfig();
+          if (cfg?.enabled && cfg?.stopOnNewMessage) {
+            const rawAgent = ctx.agent || ctx.caller?.agent || "";
+            const agentId = normalizeAgentId(rawAgent);
+            const agent = agentId ? host.store.getAgent(agentId) : null;
+            if (agent?.attached && isRealUserMessageRequest(body)) {
+              const pb = host.engine.getPlaybackStatus?.();
+              if (!pb || pb.speaking || pb.queued > 0) {
+                host.engine.stop?.();
+              }
+            }
+          }
+        }
         ctx.report?.("skipped");
       } catch {}
       return undefined;

@@ -26,6 +26,7 @@ import os
 import threading
 import time
 import urllib.request
+import uuid
 import tkinter as tk
 
 try:
@@ -36,7 +37,13 @@ except Exception:
 
 # --- Win32 setup ---
 user32 = ctypes.windll.user32
+ole32 = ctypes.windll.ole32
+oleaut32 = ctypes.windll.oleaut32
+GWL_STYLE = -16
 GWL_EXSTYLE = -20
+GW_OWNER = 4
+WS_THICKFRAME = 0x00040000
+WS_CAPTION = 0x00C00000
 WS_EX_TOPMOST = 0x00000008
 WS_EX_TOOLWINDOW = 0x00000080
 WS_EX_NOACTIVATE = 0x08000000
@@ -45,6 +52,22 @@ SWP_NOSIZE = 0x0001
 SWP_NOACTIVATE = 0x0010
 SWP_FRAMECHANGED = 0x0020
 HWND_TOPMOST = -1
+
+NON_MAIN_WINDOW_CLASSES = {
+    "#32768",  # Win32 popup menu (tray / context menu)
+    "#32770",  # Dialog box
+    "tooltips_class32",
+    "notifyiconoverflowwindow",
+    "shell_traywnd",
+    "shell_secondarytraywnd",
+    "windows.ui.core.corewindow",
+    "traynotifywnd",
+}
+
+CHAT_INPUT_KEYWORDS = (
+    "input", "message", "prompt", "chat", "ask", "composer", "editor",
+    "输入", "提示", "消息", "描述", "提问", "发送", "命令", "任务",
+)
 
 try:
     # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
@@ -95,6 +118,278 @@ def get_window_title(hwnd):
     buf = ctypes.create_unicode_buffer(length + 1)
     user32.GetWindowTextW(hwnd, buf, length + 1)
     return buf.value or ""
+
+
+def get_window_class(hwnd):
+    buf = ctypes.create_unicode_buffer(256)
+    n = user32.GetClassNameW(hwnd, buf, 256)
+    return (buf.value[:n] if n > 0 else "") or ""
+
+
+def is_main_agent_window(hwnd, rect, dpi_scale=1.0):
+    """Filter out taskbar/tray right-click menus, tooltips, popovers, and tiny helper windows
+    so the floating ball never jumps to the taskbar when right-clicking a tray icon."""
+    if not hwnd or not rect:
+        return False
+    cls = get_window_class(hwnd).lower()
+    if cls in NON_MAIN_WINDOW_CLASSES:
+        return False
+    exstyle = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+    if exstyle & WS_EX_TOOLWINDOW:
+        return False
+    scale = max(1.0, float(dpi_scale or 1.0))
+    lw = (rect[2] - rect[0]) / scale
+    lh = (rect[3] - rect[1]) / scale
+    if lw < 360 or lh < 260:
+        return False
+    owner = user32.GetWindow(hwnd, GW_OWNER)
+    if owner:
+        style = user32.GetWindowLongW(hwnd, GWL_STYLE)
+        if not (style & WS_THICKFRAME) and not (style & WS_CAPTION):
+            return False
+    return True
+
+
+def rect_point_distance(rect, px, py):
+    l, t, r, b = rect
+    dx = (l - px) if px < l else ((px - r) if px > r else 0.0)
+    dy = (t - py) if py < t else ((py - b) if py > b else 0.0)
+    return math.hypot(dx, dy)
+
+
+def pick_chat_input_rect(candidates, win_rect, dpi_scale=1.0):
+    """Select the primary chat composer input box from UIA Edit/ComboBox candidates."""
+    if not candidates or not win_rect:
+        return None
+    wl, wt, wr, wb = win_rect
+    scale = max(1.0, float(dpi_scale or 1.0))
+    win_w = max(1.0, (wr - wl) / scale)
+    win_h = max(1.0, (wb - wt) / scale)
+
+    best_score = -1e9
+    best_rect = None
+    for ct, name, r in candidates:
+        l, t, right, b = r
+        # Must sit visibly inside the target window
+        if right <= wl + 8 or l >= wr - 8 or b <= wt + 8 or t >= wb - 8:
+            continue
+        lw = (right - l) / scale
+        lh = (b - t) / scale
+        if lw < 160 or lh < 14 or lh > 460:
+            continue
+        # Ignore narrow top-bar search/address boxes
+        rel_top = (t - wt) / scale
+        if lh < 28 and rel_top < 72 and lw < win_w * 0.45:
+            continue
+
+        low_name = (name or "").lower()
+        name_hit = any(k in low_name for k in CHAT_INPUT_KEYWORDS)
+        # ComboBox (50003) is accepted only if it looks like a wide chat composer or matches input keywords
+        if ct == 50003 and not name_hit and lw < 260:
+            continue
+
+        cy_ratio = (((t + b) * 0.5) - wt) / max(1.0, (wb - wt))
+        score = 0.0
+        if ct == 50004:
+            score += 40.0
+        if name_hit:
+            score += 35.0
+        score += min(35.0, lw / 18.0)
+        if cy_ratio >= 0.35:
+            score += 15.0 + min(10.0, cy_ratio * 10.0)
+        if score > best_score:
+            best_score = score
+            best_rect = (l, t, right, b)
+    return best_rect
+
+
+class _GUID(ctypes.Structure):
+    _fields_ = [
+        ("Data1", wintypes.DWORD),
+        ("Data2", wintypes.WORD),
+        ("Data3", wintypes.WORD),
+        ("Data4", ctypes.c_ubyte * 8),
+    ]
+
+
+class _VARIANT(ctypes.Structure):
+    _fields_ = [
+        ("vt", wintypes.WORD),
+        ("r1", wintypes.WORD),
+        ("r2", wintypes.WORD),
+        ("r3", wintypes.WORD),
+        ("val", ctypes.c_longlong),
+        ("pad", ctypes.c_longlong),
+    ]
+
+
+def _make_guid(guid_str):
+    return _GUID.from_buffer_copy(uuid.UUID(guid_str).bytes_le)
+
+
+def _vcall(obj, idx, restype, *argtypes):
+    vtbl = ctypes.cast(ctypes.cast(obj, ctypes.POINTER(ctypes.c_void_p))[0], ctypes.POINTER(ctypes.c_void_p))
+    return ctypes.WINFUNCTYPE(restype, ctypes.c_void_p, *argtypes)(vtbl[idx])
+
+
+def _com_release(obj):
+    if obj and getattr(obj, "value", None):
+        try:
+            _vcall(obj, 2, wintypes.ULONG)(obj)
+        except Exception:
+            pass
+        obj.value = None
+
+
+class UIAInputTracker:
+    """Background COM/UIAutomation tracker that locates the active agent window's
+    chat input box without ever blocking the Tkinter UI thread."""
+
+    CLSID_CUIAutomation = _make_guid("{ff48dba4-60ef-4201-aa87-54103eef594e}")
+    IID_IUIAutomation = _make_guid("{30cbe57d-d9d0-452a-ab13-7ac5ac4825ee}")
+
+    def __init__(self, stop_event):
+        self.stop_event = stop_event
+        self._lock = threading.Lock()
+        self._wake = threading.Event()
+        self._target = None  # (hwnd, win_rect, dpi_scale, fast_mode)
+        self._cache = {}  # hwnd -> (input_rect_or_none, updated_at, last_valid_rect, last_valid_at)
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def set_target(self, hwnd, win_rect, dpi_scale, fast_mode=False):
+        wake_now = False
+        with self._lock:
+            prev = self._target
+            self._target = (hwnd, win_rect, dpi_scale, fast_mode) if hwnd and win_rect else None
+            if hwnd and (not prev or prev[0] != hwnd or prev[1] != win_rect or (fast_mode and not prev[3])):
+                wake_now = True
+        if wake_now:
+            self._wake.set()
+
+    def get_input_rect(self, hwnd, grace_sec=1.2):
+        if not hwnd:
+            return None
+        now = time.monotonic()
+        with self._lock:
+            entry = self._cache.get(hwnd)
+            if not entry:
+                return None
+            cur_rect, _updated_at, last_valid, last_valid_at = entry
+            if cur_rect is not None:
+                return cur_rect
+            if last_valid is not None and (now - last_valid_at) <= grace_sec:
+                return last_valid
+            return None
+
+    def _run(self):
+        co_inited = False
+        uia = ctypes.c_void_p()
+        c_edit = ctypes.c_void_p()
+        c_combo = ctypes.c_void_p()
+        c_or = ctypes.c_void_p()
+        try:
+            hr = ole32.CoInitializeEx(None, 0)  # COINIT_MULTITHREADED
+            co_inited = hr in (0, 1)
+            hr = ole32.CoCreateInstance(
+                ctypes.byref(self.CLSID_CUIAutomation),
+                None,
+                1,  # CLSCTX_INPROC_SERVER
+                ctypes.byref(self.IID_IUIAutomation),
+                ctypes.byref(uia),
+            )
+            if hr != 0 or not uia.value:
+                return
+
+            create_prop = _vcall(uia, 23, ctypes.c_long, ctypes.c_int, _VARIANT, ctypes.POINTER(ctypes.c_void_p))
+            create_or = _vcall(uia, 28, ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))
+            elem_from_hwnd = _vcall(uia, 6, ctypes.c_long, wintypes.HWND, ctypes.POINTER(ctypes.c_void_p))
+
+            v_edit = _VARIANT(); v_edit.vt = 3; v_edit.val = 50004  # UIA_EditControlTypeId
+            v_combo = _VARIANT(); v_combo.vt = 3; v_combo.val = 50003  # UIA_ComboBoxControlTypeId
+            if create_prop(uia, 30003, v_edit, ctypes.byref(c_edit)) != 0 or not c_edit.value:
+                return
+            if create_prop(uia, 30003, v_combo, ctypes.byref(c_combo)) != 0 or not c_combo.value:
+                return
+            if create_or(uia, c_edit, c_combo, ctypes.byref(c_or)) != 0 or not c_or.value:
+                return
+
+            while not self.stop_event.is_set():
+                with self._lock:
+                    target = self._target
+                if not target:
+                    self._wake.wait(0.4)
+                    self._wake.clear()
+                    continue
+
+                hwnd, win_rect, dpi_scale, fast_mode = target
+                found = self._query_hwnd(elem_from_hwnd, uia, c_or, hwnd, win_rect, dpi_scale)
+                now = time.monotonic()
+                with self._lock:
+                    prev_entry = self._cache.get(hwnd)
+                    last_valid = found if found is not None else (prev_entry[2] if prev_entry else None)
+                    last_valid_at = now if found is not None else (prev_entry[3] if prev_entry else 0.0)
+                    self._cache[hwnd] = (found, now, last_valid, last_valid_at)
+                    if len(self._cache) > 32:
+                        self._cache = {hwnd: self._cache[hwnd]}
+
+                wait_s = 0.28 if fast_mode else 1.4
+                self._wake.wait(wait_s)
+                self._wake.clear()
+        except Exception:
+            pass
+        finally:
+            _com_release(c_or)
+            _com_release(c_combo)
+            _com_release(c_edit)
+            _com_release(uia)
+            if co_inited:
+                try:
+                    ole32.CoUninitialize()
+                except Exception:
+                    pass
+
+    def _query_hwnd(self, elem_from_hwnd, uia, cond, hwnd, win_rect, dpi_scale):
+        el = ctypes.c_void_p()
+        arr = ctypes.c_void_p()
+        try:
+            if elem_from_hwnd(uia, hwnd, ctypes.byref(el)) != 0 or not el.value:
+                return None
+            find_all = _vcall(el, 6, ctypes.c_long, ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))
+            if find_all(el, 4, cond, ctypes.byref(arr)) != 0 or not arr.value:  # TreeScope_Descendants = 4
+                return None
+            length = ctypes.c_int(0)
+            if _vcall(arr, 3, ctypes.c_long, ctypes.POINTER(ctypes.c_int))(arr, ctypes.byref(length)) != 0:
+                return None
+            count = min(int(length.value), 32)
+            if count <= 0:
+                return None
+            get_el = _vcall(arr, 4, ctypes.c_long, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p))
+            candidates = []
+            for i in range(count):
+                item = ctypes.c_void_p()
+                try:
+                    if get_el(arr, i, ctypes.byref(item)) != 0 or not item.value:
+                        continue
+                    ct = ctypes.c_int(0)
+                    _vcall(item, 21, ctypes.c_long, ctypes.POINTER(ctypes.c_int))(item, ctypes.byref(ct))
+                    rc = wintypes.RECT()
+                    if _vcall(item, 43, ctypes.c_long, ctypes.POINTER(wintypes.RECT))(item, ctypes.byref(rc)) != 0:
+                        continue
+                    bname = ctypes.c_void_p()
+                    _vcall(item, 23, ctypes.c_long, ctypes.POINTER(ctypes.c_void_p))(item, ctypes.byref(bname))
+                    nm = ctypes.wstring_at(bname.value) if bname.value else ""
+                    if bname.value:
+                        oleaut32.SysFreeString(bname)
+                    candidates.append((int(ct.value), nm, (rc.left, rc.top, rc.right, rc.bottom)))
+                finally:
+                    _com_release(item)
+            return pick_chat_input_rect(candidates, win_rect, dpi_scale)
+        except Exception:
+            return None
+        finally:
+            _com_release(arr)
+            _com_release(el)
 
 
 def get_window_pid(hwnd):
@@ -214,6 +509,7 @@ class FloatingBallApp:
         self.consecutive_errors = 0
 
         self.active_agent = None
+        self.active_hwnd = None
         self.active_rect = None
         self.dpi_scale = 1.0
         self.visible = False
@@ -223,8 +519,10 @@ class FloatingBallApp:
         self.pulse_step = 0
         self.last_ball_render_key = None
         self.menu_open = False
+        self.drag_near_input = False
         # Optimistic per-agent position overrides so releasing a drag never snaps back before poll sync
         self.local_positions = {}
+        self.uia_tracker = UIAInputTracker(self.stop_event)
 
         # Foreground reporting throttle
         self.last_reported_fg = None
@@ -375,7 +673,7 @@ class FloatingBallApp:
         pos = agent.get("ballPosition")
         return pos if isinstance(pos, dict) else None
 
-    def capture_position(self, rect, bx, by, size, dpi_scale):
+    def capture_window_position(self, rect, bx, by, size, dpi_scale):
         """Record exact drag drop coordinates relative to the nearest quadrant corner
         without snapping or moving the ball."""
         left, top, right, bottom = rect
@@ -401,20 +699,101 @@ class FloatingBallApp:
 
         ox = max(-4000, min(4000, ox))
         oy = max(-4000, min(4000, oy))
-        return {"anchor": anchor, "offsetX": ox, "offsetY": oy}
+        return {"mode": "window", "anchor": anchor, "offsetX": ox, "offsetY": oy}
 
-    def compute_position(self, rect, cfg, agent, dpi_scale):
+    def capture_input_position(self, input_rect, win_rect, bx, by, size, dpi_scale):
+        """Record position relative to the detected chat input box so the ball automatically
+        follows when the input box moves (e.g., from center on new-chat to bottom in active chat)."""
+        il, it, ir, ib = input_rect
+        scale = max(1.0, float(dpi_scale or 1.0))
+        cx = bx + size * 0.5
+        cy = by + size * 0.5
+        icx = (il + ir) * 0.5
+        icy = (it + ib) * 0.5
+
+        if cx >= ir - 16 * scale:
+            side = "right"
+            ox = int(round((bx - ir) / scale))
+            oy = int(round((cy - icy) / scale))
+        elif cx <= il + 16 * scale:
+            side = "left"
+            ox = int(round((il - (bx + size)) / scale))
+            oy = int(round((cy - icy) / scale))
+        elif cy < it:
+            side = "top"
+            ox = int(round((cx - icx) / scale))
+            oy = int(round((it - (by + size)) / scale))
+        else:
+            side = "bottom"
+            ox = int(round((cx - icx) / scale))
+            oy = int(round((by - ib) / scale))
+
+        ox = max(-800, min(800, ox))
+        oy = max(-800, min(800, oy))
+        fb = self.capture_window_position(win_rect, bx, by, size, scale)
+        return {
+            "mode": "input",
+            "side": side,
+            "offsetX": ox,
+            "offsetY": oy,
+            "fallback": {"anchor": fb["anchor"], "offsetX": fb["offsetX"], "offsetY": fb["offsetY"]},
+        }
+
+    def capture_position(self, rect, bx, by, size, dpi_scale, input_rect=None):
+        scale = max(1.0, float(dpi_scale or 1.0))
+        if input_rect is not None:
+            cx = bx + size * 0.5
+            cy = by + size * 0.5
+            if rect_point_distance(input_rect, cx, cy) / scale <= 115.0:
+                return self.capture_input_position(input_rect, rect, bx, by, size, scale)
+        return self.capture_window_position(rect, bx, by, size, scale)
+
+    def _compute_window_xy(self, rect, win_pos, size, dpi_scale):
+        left, top, right, bottom = rect
+        anchor = win_pos["anchor"]
+        ox = int(round(int(win_pos.get("offsetX", 0)) * dpi_scale))
+        oy = int(round(int(win_pos.get("offsetY", 0)) * dpi_scale))
+        x = (left + ox) if anchor[1] == "l" else (right - size - ox)
+        y = (top + oy) if anchor[0] == "t" else (bottom - size - oy)
+        return x, y
+
+    def compute_position(self, rect, cfg, agent, dpi_scale, input_rect=None):
         logical_size = int(cfg.get("size", 46))
         size = max(36, int(round(logical_size * dpi_scale)))
         left, top, right, bottom = rect
         pos = self.get_effective_ball_position(agent)
 
-        if isinstance(pos, dict) and pos.get("anchor") in ("tl", "tr", "bl", "br"):
-            anchor = pos["anchor"]
-            ox = int(round(int(pos.get("offsetX", 0)) * dpi_scale))
-            oy = int(round(int(pos.get("offsetY", 0)) * dpi_scale))
-            x = (left + ox) if anchor[1] == "l" else (right - size - ox)
-            y = (top + oy) if anchor[0] == "t" else (bottom - size - oy)
+        if isinstance(pos, dict) and pos.get("mode") == "input":
+            if input_rect is not None:
+                il, it, ir, ib = input_rect
+                icx = (il + ir) * 0.5
+                icy = (it + ib) * 0.5
+                ox = int(round(int(pos.get("offsetX", 14)) * dpi_scale))
+                oy = int(round(int(pos.get("offsetY", 0)) * dpi_scale))
+                side = pos.get("side") or "right"
+                if side == "left":
+                    x = il - size - ox
+                    y = int(round(icy + oy - size * 0.5))
+                elif side == "top":
+                    x = int(round(icx + ox - size * 0.5))
+                    y = it - size - oy
+                elif side == "bottom":
+                    x = int(round(icx + ox - size * 0.5))
+                    y = ib + oy
+                else:
+                    x = ir + ox
+                    y = int(round(icy + oy - size * 0.5))
+                # Keep cleanly within the window vertical bounds when an input shrinks near bottom
+                y = max(top + 4, min(y, bottom - size - 6))
+            elif isinstance(pos.get("fallback"), dict) and pos["fallback"].get("anchor") in ("tl", "tr", "bl", "br"):
+                x, y = self._compute_window_xy(rect, pos["fallback"], size, dpi_scale)
+            else:
+                margin_r = int(round(int(cfg.get("marginRight", 24)) * dpi_scale))
+                margin_b = int(round(int(cfg.get("marginBottom", 78)) * dpi_scale))
+                x = right - size - margin_r
+                y = bottom - size - margin_b
+        elif isinstance(pos, dict) and pos.get("anchor") in ("tl", "tr", "bl", "br"):
+            x, y = self._compute_window_xy(rect, pos, size, dpi_scale)
         else:
             margin_r = int(round(int(cfg.get("marginRight", 24)) * dpi_scale))
             margin_b = int(round(int(cfg.get("marginBottom", 78)) * dpi_scale))
@@ -594,7 +973,7 @@ class FloatingBallApp:
         tag = str(agent.get("shortLabel") or agent.get("id", "")[:3]).upper()[:4]
         anim_phase = (self.pulse_step % 6) if is_active_audio else 0
 
-        render_key = (agent.get("id"), is_speaking_enabled, is_active_audio, anim_phase, size, tag)
+        render_key = (agent.get("id"), is_speaking_enabled, is_active_audio, anim_phase, size, tag, self.drag_near_input)
         if render_key == self.last_ball_render_key:
             return
         self.last_ball_render_key = render_key
@@ -607,7 +986,11 @@ class FloatingBallApp:
 
         pad = max(2, int(round(size * 0.055)))
         stroke_outer = max(2.0, size * 0.045)
-        if is_active_audio:
+        if self.drag_near_input:
+            ring_color = "#60a5fa"
+            fill_color = "#1a2639"
+            icon_color = "#93c5fd"
+        elif is_active_audio:
             ring_color = "#5eead4" if (anim_phase % 2 == 0) else "#2dd4bf"
             fill_color = "#0f766e"
             icon_color = "#ecfeff"
@@ -738,13 +1121,19 @@ class FloatingBallApp:
                         matched = any_agent if (any_agent and any_agent.get("attached")) else None
                         if matched:
                             rect = get_window_rect(fg)
-                            if rect and (rect[2] - rect[0] > 180) and (rect[3] - rect[1] > 140):
+                            dpi = get_window_dpi_scale(fg)
+                            if rect and is_main_agent_window(fg, rect, dpi):
                                 if self.active_agent and self.active_agent.get("id") != matched.get("id"):
                                     self.hide_replay_popup()
-                                self.dpi_scale = get_window_dpi_scale(fg)
+                                self.dpi_scale = dpi
                                 self.active_agent = matched
+                                self.active_hwnd = fg
                                 self.active_rect = rect
-                                x, y, size = self.compute_position(rect, fb_cfg, matched, self.dpi_scale)
+                                pos_cfg = self.get_effective_ball_position(matched)
+                                fast_uia = bool(isinstance(pos_cfg, dict) and pos_cfg.get("mode") == "input")
+                                self.uia_tracker.set_target(fg, rect, dpi, fast_mode=fast_uia)
+                                input_rect = self.uia_tracker.get_input_rect(fg) if fast_uia else None
+                                x, y, size = self.compute_position(rect, fb_cfg, matched, self.dpi_scale, input_rect=input_rect)
                                 self.show_at(x, y, size)
                                 if playback.get("speaking") and playback.get("agentId") == matched.get("id"):
                                     self.pulse_step = (self.pulse_step + 1) % 6
@@ -756,9 +1145,29 @@ class FloatingBallApp:
                                     self.draw_replay_circle(rsize)
                                 self.root.after(150, self.tick)
                                 return
+                            # Foreground belongs to an agent process, but it is a tray context menu / popup / tiny helper.
+                            # Keep ball steady if its main window is still visible; otherwise hide instead of jumping to taskbar.
+                            if (
+                                self.visible
+                                and self.active_agent
+                                and self.active_agent.get("id") == matched.get("id")
+                                and self.active_hwnd
+                                and user32.IsWindow(self.active_hwnd)
+                                and user32.IsWindowVisible(self.active_hwnd)
+                                and not user32.IsIconic(self.active_hwnd)
+                            ):
+                                if playback.get("speaking") and playback.get("agentId") == matched.get("id"):
+                                    self.pulse_step = (self.pulse_step + 1) % 6
+                                else:
+                                    self.pulse_step = 0
+                                self.draw_ball(matched, playback, self.phys_ball_size)
+                                self.root.after(150, self.tick)
+                                return
                     else:
                         self.report_foreground("")
+                    self.uia_tracker.set_target(None, None, 1.0, False)
                     self.active_agent = None
+                    self.active_hwnd = None
                     self.active_rect = None
                     self.hide()
                 elif self.active_agent:
@@ -793,10 +1202,13 @@ class FloatingBallApp:
     def on_press(self, event):
         self.dragging = True
         self.drag_moved = False
+        self.drag_near_input = False
         self.drag_start_x = event.x_root
         self.drag_start_y = event.y_root
         self.win_start_x = self.root.winfo_x()
         self.win_start_y = self.root.winfo_y()
+        if self.active_hwnd and self.active_rect:
+            self.uia_tracker.set_target(self.active_hwnd, self.active_rect, self.dpi_scale, fast_mode=True)
 
     def on_drag(self, event):
         if not self.dragging:
@@ -814,11 +1226,27 @@ class FloatingBallApp:
             geom = f"{self.phys_ball_size}x{self.phys_ball_size}+{nx}+{ny}"
             self.root.geometry(geom)
             self.last_geom = geom
+            input_rect = self.uia_tracker.get_input_rect(self.active_hwnd) if self.active_hwnd else None
+            near = False
+            if input_rect is not None:
+                cx = nx + self.phys_ball_size * 0.5
+                cy = ny + self.phys_ball_size * 0.5
+                near = (rect_point_distance(input_rect, cx, cy) / max(1.0, self.dpi_scale)) <= 115.0
+            if near != self.drag_near_input:
+                self.drag_near_input = near
+                if self.active_agent:
+                    snap = self.get_snapshot() or {}
+                    self.draw_ball(self.active_agent, snap.get("playback") or {}, self.phys_ball_size)
 
     def on_release(self, event):
         was_drag = self.drag_moved
         self.dragging = False
         self.drag_moved = False
+        was_near = self.drag_near_input
+        self.drag_near_input = False
+        if was_near and self.active_agent:
+            snap = self.get_snapshot() or {}
+            self.draw_ball(self.active_agent, snap.get("playback") or {}, self.phys_ball_size)
 
         if was_drag and self.active_rect and self.active_agent:
             aid = self.active_agent["id"]
@@ -826,7 +1254,8 @@ class FloatingBallApp:
             by = self.root.winfo_y()
             self.ball_x = bx
             self.ball_y = by
-            pos = self.capture_position(self.active_rect, bx, by, self.phys_ball_size, self.dpi_scale)
+            input_rect = self.uia_tracker.get_input_rect(self.active_hwnd) if self.active_hwnd else None
+            pos = self.capture_position(self.active_rect, bx, by, self.phys_ball_size, self.dpi_scale, input_rect=input_rect)
             self.local_positions[aid] = (pos, time.monotonic() + 2.5)
             self.active_agent["ballPosition"] = pos
             self.send_async("/api/ball/offset", {"agentId": aid, "ballPosition": pos})
@@ -882,13 +1311,53 @@ class FloatingBallApp:
                     command=lambda target_id=pid: self.send_async("/api/ball/profile", {"profileId": target_id}),
                 )
             menu.add_cascade(label="切换全局 TTS 模型", menu=sub)
-        has_custom_pos = self.get_effective_ball_position(agent) is not None
+        cur_pos = self.get_effective_ball_position(agent)
+        has_custom_pos = cur_pos is not None
+        is_input_docked = isinstance(cur_pos, dict) and cur_pos.get("mode") == "input"
+        cur_input_rect = self.uia_tracker.get_input_rect(self.active_hwnd) if self.active_hwnd else None
+
+        def do_dock_input():
+            fb = self.capture_window_position(self.active_rect, self.ball_x, self.ball_y, self.phys_ball_size, self.dpi_scale) if self.active_rect else {"anchor": "br", "offsetX": 24, "offsetY": 78}
+            new_pos = {
+                "mode": "input",
+                "side": "right",
+                "offsetX": 14,
+                "offsetY": 0,
+                "fallback": {"anchor": fb["anchor"], "offsetX": fb["offsetX"], "offsetY": fb["offsetY"]},
+            }
+            self.local_positions[aid] = (new_pos, time.monotonic() + 2.5)
+            if self.active_agent and self.active_agent.get("id") == aid:
+                self.active_agent["ballPosition"] = new_pos
+            if self.active_hwnd and self.active_rect:
+                self.uia_tracker.set_target(self.active_hwnd, self.active_rect, self.dpi_scale, fast_mode=True)
+            self.send_async("/api/ball/offset", {"agentId": aid, "ballPosition": new_pos})
+
+        def do_undock_input():
+            if not self.active_rect:
+                return
+            win_pos = self.capture_window_position(self.active_rect, self.ball_x, self.ball_y, self.phys_ball_size, self.dpi_scale)
+            self.local_positions[aid] = (win_pos, time.monotonic() + 2.5)
+            if self.active_agent and self.active_agent.get("id") == aid:
+                self.active_agent["ballPosition"] = win_pos
+            self.send_async("/api/ball/offset", {"agentId": aid, "ballPosition": win_pos})
 
         def do_reset_pos():
             self.local_positions[aid] = (None, time.monotonic() + 2.5)
             if self.active_agent and self.active_agent.get("id") == aid:
                 self.active_agent["ballPosition"] = None
             self.send_async("/api/ball/offset", {"agentId": aid, "reset": True})
+
+        if is_input_docked:
+            menu.add_command(
+                label="✓ 已吸附输入框（点击改为固定窗口位置）",
+                command=do_undock_input,
+            )
+        else:
+            menu.add_command(
+                label="吸附到输入框右侧（自动跟随）" if cur_input_rect else "吸附到输入框右侧（当前窗口未检测到输入框）",
+                state="normal" if cur_input_rect else "disabled",
+                command=do_dock_input,
+            )
 
         menu.add_command(
             label="重置此窗口悬浮球位置",

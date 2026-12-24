@@ -3,7 +3,14 @@ import { appendFileSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from "n
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { cleanTextForSpeech, extractReplyPayload, isAuxiliaryRequest, normalizeAgentId } from "../src/text-extractor.mjs";
+import {
+  cleanTextForSpeech,
+  extractReplyPayload,
+  isAuxiliaryRequest,
+  isAuxiliaryRequestBody,
+  isRealUserMessageRequest,
+  normalizeAgentId,
+} from "../src/text-extractor.mjs";
 import { createVoiceStore } from "../src/store.mjs";
 import { createVoiceHooks } from "../src/hooks.mjs";
 import { createAntigravityWatcher } from "../src/agy-watcher.mjs";
@@ -94,9 +101,47 @@ describe("text-extractor", () => {
 
   test("filters background auxiliary requests without dropping normal chat", () => {
     expect(isAuxiliaryRequest({}, '{"isNewTopic": false, "title": "Voice Chat"}', {})).toBe(true);
+    expect(isAuxiliaryRequest({}, "<title>大狗叫</title>\n<branch>claude/da-gou-jiao</branch>", {})).toBe(true);
     expect(isAuxiliaryRequest({}, "Short Title", {
       request: { max_tokens: 32, system: "Generate a concise title for this conversation." },
     })).toBe(true);
+    // Claude Code prompt suggestion appended at the tail of conversation history
+    const suggestionReq = {
+      model: "claude-haiku-5-5",
+      messages: [
+        { role: "user", content: "大狗叫" },
+        { role: "assistant", content: "🐕 汪汪！怎么了？" },
+        { role: "user", content: "[SUGGESTION MODE: Suggest what the user might naturally type next into Claude Code.]" },
+      ],
+    };
+    expect(isAuxiliaryRequestBody(suggestionReq)).toBe(true);
+    expect(isRealUserMessageRequest(suggestionReq)).toBe(false);
+
+    // Claude Desktop session title + branch generator prompt
+    const titleBranchReq = {
+      system: "You are coming up with a succinct title and git branch name for a coding session. Wrap the title in <title> tags.",
+      messages: [{ role: "user", content: "<description>大狗叫</description>" }],
+    };
+    expect(isAuxiliaryRequestBody(titleBranchReq)).toBe(true);
+
+    // Tool result continuation should not count as a new human message
+    expect(isRealUserMessageRequest({
+      messages: [
+        { role: "user", content: "帮我查一下文件" },
+        { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "read" }] },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: "ok" }] },
+      ],
+    })).toBe(false);
+
+    // Genuine new user message should return true
+    expect(isRealUserMessageRequest({
+      messages: [
+        { role: "user", content: "大狗叫" },
+        { role: "assistant", content: "汪汪" },
+        { role: "user", content: "换个话题" },
+      ],
+    })).toBe(true);
+
     expect(isAuxiliaryRequest({}, "你好，我已经帮你改好了。", {
       request: { max_tokens: 4096, system: "You are a helpful coding assistant." },
     })).toBe(false);
@@ -151,9 +196,12 @@ describe("hooks.onResponse", () => {
     store.updateAgent("codex", { attached: true, speaking: true });
 
     const spoken = [];
+    let stopCalls = 0;
     const fakeHost = {
       store,
       engine: {
+        getPlaybackStatus: () => ({ speaking: true, agentId: "codex", queued: 0 }),
+        stop: () => { stopCalls++; },
         speak: async (arg) => {
           spoken.push(arg);
           return { ok: true };
@@ -163,6 +211,35 @@ describe("hooks.onResponse", () => {
     const hooks = createVoiceHooks(() => fakeHost);
     expect(typeof hooks.onRequest).toBe("function");
     expect(await hooks.onRequest({ model: "test" }, {})).toBeUndefined();
+
+    // Prompt suggestion background request must NOT stop current speech and must be skipped in onResponse via ctx.state
+    const sugCtx = { agent: "codex", protocol: "anthropic", success: true, state: {} };
+    expect(await hooks.onRequest({
+      messages: [
+        { role: "user", content: "大狗叫" },
+        { role: "assistant", content: "汪汪" },
+        { role: "user", content: "[SUGGESTION MODE: Suggest what the user might naturally type next into Claude Code.]" },
+      ],
+    }, sugCtx)).toBeUndefined();
+    expect(stopCalls).toBe(0);
+    expect(sugCtx.state.isAuxRequest).toBe(true);
+    await hooks.onResponse(
+      { stop_reason: "end_turn", content: [{ type: "text", text: "我想要一只狗" }] },
+      sugCtx
+    );
+    expect(spoken.length).toBe(0);
+
+    // Sending a genuine new user message stops ongoing TTS when stopOnNewMessage=true
+    const newMsgCtx = { agent: "codex", protocol: "anthropic", state: {} };
+    await hooks.onRequest({ messages: [{ role: "user", content: "下一题" }] }, newMsgCtx);
+    expect(stopCalls).toBe(1);
+    expect(newMsgCtx.state.isAuxRequest).toBe(false);
+
+    // When stopOnNewMessage is turned off, new user message does not stop TTS
+    store.updateConfig({ stopOnNewMessage: false });
+    await hooks.onRequest({ messages: [{ role: "user", content: "再问一句" }] }, { agent: "codex", state: {} });
+    expect(stopCalls).toBe(1);
+    store.updateConfig({ stopOnNewMessage: true });
 
     // Unchecked claude-desktop should not speak
     await hooks.onResponse(
@@ -331,7 +408,7 @@ describe("server API & custom TTS synthesis", () => {
       expect(dashJson.config.agents.find((a) => a.id === "codex").speaking).toBe(false);
       expect(dashJson.lastReplies.codex.hasReply).toBe(true);
 
-      // Per-agent independent floating ball positions (no snapping, persists per agent without touching others)
+      // Per-agent independent floating ball positions (window mode + input-box dock mode)
       const pos1 = await fetch(`http://127.0.0.1:${port}/api/ball/offset`, {
         method: "POST",
         headers: { Authorization: `Bearer ${ballToken}`, "Content-Type": "application/json" },
@@ -339,18 +416,27 @@ describe("server API & custom TTS synthesis", () => {
       });
       expect(pos1.status).toBe(200);
       const pos1Json = await pos1.json();
-      expect(pos1Json.agents.find((a) => a.id === "codex").ballPosition).toEqual({ anchor: "tl", offsetX: 342, offsetY: 128 });
+      expect(pos1Json.agents.find((a) => a.id === "codex").ballPosition).toEqual({ mode: "window", anchor: "tl", offsetX: 342, offsetY: 128 });
       expect(pos1Json.agents.find((a) => a.id === "claude-desktop").ballPosition).toBeNull();
 
       const pos2 = await fetch(`http://127.0.0.1:${port}/api/ball/offset`, {
         method: "POST",
         headers: { Authorization: `Bearer ${ballToken}`, "Content-Type": "application/json" },
-        body: JSON.stringify({ agentId: "claude-desktop", ballPosition: { anchor: "br", offsetX: -12, offsetY: 905 } }),
+        body: JSON.stringify({
+          agentId: "claude-desktop",
+          ballPosition: { mode: "input", side: "right", offsetX: 14, offsetY: 0, fallback: { anchor: "br", offsetX: 24, offsetY: 78 } },
+        }),
       });
       expect(pos2.status).toBe(200);
       const pos2Json = await pos2.json();
-      expect(pos2Json.agents.find((a) => a.id === "codex").ballPosition).toEqual({ anchor: "tl", offsetX: 342, offsetY: 128 });
-      expect(pos2Json.agents.find((a) => a.id === "claude-desktop").ballPosition).toEqual({ anchor: "br", offsetX: -12, offsetY: 905 });
+      expect(pos2Json.agents.find((a) => a.id === "codex").ballPosition).toEqual({ mode: "window", anchor: "tl", offsetX: 342, offsetY: 128 });
+      expect(pos2Json.agents.find((a) => a.id === "claude-desktop").ballPosition).toEqual({
+        mode: "input",
+        side: "right",
+        offsetX: 14,
+        offsetY: 0,
+        fallback: { anchor: "br", offsetX: 24, offsetY: 78 },
+      });
 
       // Reset single agent ball position without affecting other agents
       const rst1 = await fetch(`http://127.0.0.1:${port}/api/ball/offset`, {
@@ -361,12 +447,18 @@ describe("server API & custom TTS synthesis", () => {
       expect(rst1.status).toBe(200);
       const rst1Json = await rst1.json();
       expect(rst1Json.agents.find((a) => a.id === "codex").ballPosition).toBeNull();
-      expect(rst1Json.agents.find((a) => a.id === "claude-desktop").ballPosition).toEqual({ anchor: "br", offsetX: -12, offsetY: 905 });
+      expect(rst1Json.agents.find((a) => a.id === "claude-desktop").ballPosition.mode).toBe("input");
 
       // Reload from disk verifies persistence
       const reloaded = createVoiceStore({ dataDirectory: dir });
       expect(reloaded.getAgent("codex").ballPosition).toBeNull();
-      expect(reloaded.getAgent("claude-desktop").ballPosition).toEqual({ anchor: "br", offsetX: -12, offsetY: 905 });
+      expect(reloaded.getAgent("claude-desktop").ballPosition).toEqual({
+        mode: "input",
+        side: "right",
+        offsetX: 14,
+        offsetY: 0,
+        fallback: { anchor: "br", offsetX: 24, offsetY: 78 },
+      });
     } finally {
       srv.close();
     }

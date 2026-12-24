@@ -10,7 +10,7 @@ import { cleanTextForSpeech } from "./text-extractor.mjs";
 const TAIL_BYTES = 64 * 1024;
 
 export function createAntigravityWatcher({ store, engine, pollMs = 700 } = {}) {
-  // filePath -> { size, mtimeMs, maxStepIndex }
+  // filePath -> { size, mtimeMs, maxStepIndex, maxUserStep }
   const tracked = new Map();
   let timer = null;
   let initialized = false;
@@ -81,24 +81,31 @@ export function createAntigravityWatcher({ store, engine, pollMs = 700 } = {}) {
 
     const records = readTailRecords(file.path, file.size);
     let maxStep = prev ? prev.maxStepIndex : -1;
+    let maxUserStep = prev ? prev.maxUserStep : -1;
 
     // On initial snapshot (startup) we only record existing step_index values
-    // and never replay historical messages.
+    // and never replay historical messages or trigger stopOnNewMessage.
     if (!initialized && !prev) {
       for (const r of records) {
-        if (Number.isSafeInteger(r.step_index) && r.step_index > maxStep) {
-          maxStep = r.step_index;
+        if (Number.isSafeInteger(r.step_index)) {
+          if (r.step_index > maxStep) maxStep = r.step_index;
+          if (r.type === "USER_INPUT" && r.step_index > maxUserStep) maxUserStep = r.step_index;
         }
       }
-      tracked.set(file.path, { size: file.size, mtimeMs: file.mtimeMs, maxStepIndex: maxStep });
+      tracked.set(file.path, { size: file.size, mtimeMs: file.mtimeMs, maxStepIndex: maxStep, maxUserStep });
       return;
     }
 
     const cfg = store.getConfig();
     const freshReplies = [];
+    let sawNewUserInput = false;
 
     for (const r of records) {
       const idx = Number.isSafeInteger(r.step_index) ? r.step_index : -1;
+      if (r.type === "USER_INPUT" && idx > maxUserStep) {
+        maxUserStep = idx;
+        sawNewUserInput = true;
+      }
       if (idx <= maxStep) continue;
 
       // Only advance maxStep past completed steps so a RUNNING step will be
@@ -121,7 +128,11 @@ export function createAntigravityWatcher({ store, engine, pollMs = 700 } = {}) {
       freshReplies.push(cleaned);
     }
 
-    tracked.set(file.path, { size: file.size, mtimeMs: file.mtimeMs, maxStepIndex: maxStep });
+    tracked.set(file.path, { size: file.size, mtimeMs: file.mtimeMs, maxStepIndex: maxStep, maxUserStep });
+
+    if (sawNewUserInput && cfg.stopOnNewMessage && freshReplies.length === 0) {
+      engine.stop?.();
+    }
 
     if (freshReplies.length === 0) return;
     // Speak the newest completed reply from this scan
