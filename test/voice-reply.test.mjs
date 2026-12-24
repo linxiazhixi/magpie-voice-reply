@@ -135,6 +135,8 @@ describe("hooks.onResponse", () => {
       },
     };
     const hooks = createVoiceHooks(() => fakeHost);
+    expect(typeof hooks.onRequest).toBe("function");
+    expect(await hooks.onRequest({ model: "test" }, {})).toBeUndefined();
 
     // Unchecked claude-desktop should not speak
     await hooks.onResponse(

@@ -7,6 +7,15 @@ import { cleanTextForSpeech, extractReplyPayload, normalizeAgentId } from "./tex
 
 export function createVoiceHooks(getHost = voiceReplyHost) {
   return {
+    // Magpie requires magpie.hooks to export onRequest so the hook participates
+    // in the request run and receives the decoded reply in onResponse.
+    // Returning undefined keeps the original request bytes untouched with zero overhead.
+    async onRequest(_body, ctx = {}) {
+      try {
+        ctx.report?.("skipped");
+      } catch {}
+      return undefined;
+    },
     async onResponse(reply, ctx = {}) {
       try {
         if (ctx.success === false) return;
@@ -55,4 +64,5 @@ export function createVoiceHooks(getHost = voiceReplyHost) {
 }
 
 const hooks = createVoiceHooks();
+export const onRequest = hooks.onRequest;
 export const onResponse = hooks.onResponse;
