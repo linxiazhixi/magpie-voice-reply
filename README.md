@@ -16,10 +16,11 @@
   - 默认 **「仅朗读当前前台窗口」**（多窗口并行不抢麦、后台窗口回复自动留档可点重播），也支持「排队依次朗读」和「新回复打断旧回复」；
   - 自动过滤重开软件时的标题生成、建议补全、纯 JSON 等后台辅助请求。
 - **万能自定义 TTS + 免费兜底**：
-  - **Fish Audio 原生**（默认锁 `s3-pro-free` \$0 免费模型，支持自定义 `reference_id` 音色）；
-  - **OpenAI 兼容接口**（`/audio/speech`，兼容硅基流动、MiMo TTS、Fish `/compat/v1`、OpenRouter、本地 Kokoro 等任意站）；
+  - **Fish Audio 原生**（默认锁 `s3-pro-free` \$0 免费模型，支持一键拉取你的自建/热门 `reference_id` 音色）；
+  - **OpenAI TTS (`/audio/speech`)**、**OpenAI Chat Completions (`/chat/completions`，原生适配 MiMo-V2.5-TTS 与音频对话模型)**、**OpenAI Responses (`/responses`)**、**Anthropic Messages (`/messages`)**；
   - **自定义 HTTP 接口**（支持自定义 Header、JSON Body 模板及二进制/Base64/URL 音频返回）；
-  - **内置免费 Edge-TTS**（无需 API Key，支持主通道缺 Key / 429 / 超时时自动无缝降级）。
+  - **内置免费 Edge-TTS**（无需 API Key，支持拉取完整微软音色列表及主通道失败自动降级）；
+  - **便捷配置体验**：支持勾选「自动补全 `/v1`」（不重复带 `/v1`）与实时 URL 预览、手动点击「获取模型 / 获取音色」搜索点选、删除来源前二次确认弹窗。
 - **Antigravity 双模无缝兼容**：
   - 未接入 Magpie 网关（官方直连）时，仅在勾选 `Antigravity Desktop` 后增量只读监听其原生 `transcript.jsonl`（不写入日志、不膨胀磁盘）；
   - 后续切由 Magpie 网关管理时自动通过短窗口去重无缝衔接，绝不重复朗读。

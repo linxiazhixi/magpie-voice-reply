@@ -143,11 +143,29 @@
     @media (max-width: 640px) { .form-grid { grid-template-columns: 1fr; } }
     .field { display: flex; flex-direction: column; gap: 5px; }
     .field.full { grid-column: 1 / -1; }
-    .field label { font-size: 12px; color: var(--muted); display: flex; justify-content: space-between; gap: 8px; }
+    .field label { font-size: 12px; color: var(--muted); display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .field label > span:first-child { white-space: nowrap; }
     .field input, .field select { width: 100%; background: var(--surface); }
     .field textarea { background: var(--surface); }
-    .input-row { display: flex; gap: 6px; }
-    .input-row input { flex: 1; }
+    .input-row { display: flex; gap: 6px; align-items: center; }
+    .input-row input { flex: 1; min-width: 0; }
+    .url-meta { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-top: 2px; }
+    .url-preview { font: 11px/1.4 Consolas, monospace; color: var(--muted); word-break: break-all; }
+    .picker-box { display: grid; gap: 6px; padding: 8px; border-radius: 7px; background: var(--surface); border: 1px solid var(--line); margin-top: 4px; }
+    .picker-head { display: flex; gap: 6px; align-items: center; }
+    .picker-head input { flex: 1; padding: 5px 8px; font-size: 12px; }
+    .picker-note { font-size: 11px; color: var(--muted); }
+    .modal-backdrop {
+      position: fixed; inset: 0; z-index: 200; background: rgba(0, 0, 0, .58);
+      display: flex; align-items: center; justify-content: center; padding: 20px;
+    }
+    .modal-card {
+      width: min(420px, 100%); background: var(--surface); border: 1px solid var(--line);
+      border-radius: 12px; padding: 20px; box-shadow: 0 14px 40px rgba(0, 0, 0, .45); display: grid; gap: 12px;
+    }
+    .modal-card h3 { margin: 0; font-size: 16px; }
+    .modal-card p { margin: 0; font-size: 13px; color: var(--muted); line-height: 1.6; }
+    .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
     .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
     .chip { font-size: 11px; padding: 3px 8px; border-radius: 999px; background: var(--surface); }
     .editor-actions { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; padding-top: 6px; border-top: 1px solid var(--line); }
@@ -262,10 +280,13 @@
             <input id="ed-name" type="text" placeholder="例如：Fish 免费女声 / 硅基流动 CosyVoice">
           </div>
           <div class="field">
-            <label for="ed-type">接口类型</label>
+            <label for="ed-type"><span>接口类型</span></label>
             <select id="ed-type">
               <option value="fish">Fish Audio 原生 (/v1/tts)</option>
-              <option value="openai_compat">OpenAI 兼容 (/audio/speech)</option>
+              <option value="openai_compat">OpenAI TTS (/audio/speech)</option>
+              <option value="openai_chat">OpenAI Chat Completions (/chat/completions)</option>
+              <option value="openai_responses">OpenAI Responses (/responses)</option>
+              <option value="anthropic_messages">Anthropic Messages (/messages)</option>
               <option value="custom_http">自定义 HTTP (JSON/Binary)</option>
               <option value="edge">Edge-TTS（微软免费内置）</option>
             </select>
@@ -276,11 +297,18 @@
               <span>API 地址</span>
               <span class="hint" id="hint-api-base"></span>
             </label>
-            <input id="ed-api-base" type="text" placeholder="https://api.fish.audio/v1/tts">
+            <input id="ed-api-base" type="text" placeholder="https://api.fish.audio">
+            <div class="url-meta">
+              <label class="switch" style="font-size:12px;">
+                <input type="checkbox" id="ed-auto-v1" checked>
+                <span>自动补全 /v1（未含 /v1 时自动带上，已含不重复）</span>
+              </label>
+              <span class="url-preview" id="url-preview"></span>
+            </div>
           </div>
 
           <div class="field" id="wrap-api-key">
-            <label for="ed-api-key">API Key（仅保存在本机 Magpie 数据目录）</label>
+            <label for="ed-api-key"><span>API Key（仅存本机）</span></label>
             <div class="input-row">
               <input id="ed-api-key" type="password" autocomplete="off" placeholder="留空则尝试读取右侧环境变量">
               <button type="button" class="sm" id="btn-toggle-key">显示</button>
@@ -288,7 +316,7 @@
           </div>
 
           <div class="field" id="wrap-api-key-env">
-            <label for="ed-api-key-env">或从环境变量读取（可选）</label>
+            <label for="ed-api-key-env"><span>或从环境变量读取（可选）</span></label>
             <input id="ed-api-key-env" type="text" placeholder="如 FISH_API_KEY">
           </div>
 
@@ -297,7 +325,18 @@
               <span>模型名称</span>
               <span class="hint" id="hint-model"></span>
             </label>
-            <input id="ed-model" type="text" placeholder="s3-pro-free">
+            <div class="input-row">
+              <input id="ed-model" type="text" placeholder="s3-pro-free">
+              <button type="button" class="sm" id="btn-fetch-models">获取模型</button>
+            </div>
+            <div class="picker-box" id="model-picker-box" hidden>
+              <div class="picker-head">
+                <input type="search" id="model-picker-filter" placeholder="输入关键词筛选模型…">
+                <button type="button" class="sm" id="btn-close-model-picker">收起</button>
+              </div>
+              <select id="model-picker-select" size="5"></select>
+              <span class="picker-note" id="model-picker-note"></span>
+            </div>
           </div>
 
           <div class="field" id="wrap-voice">
@@ -305,7 +344,18 @@
               <span id="lbl-voice">音色 / Voice ID</span>
               <span class="hint" id="hint-voice"></span>
             </label>
-            <input id="ed-voice" type="text" placeholder="留空使用模型默认音色">
+            <div class="input-row">
+              <input id="ed-voice" type="text" placeholder="留空使用模型默认音色">
+              <button type="button" class="sm" id="btn-fetch-voices">获取音色</button>
+            </div>
+            <div class="picker-box" id="voice-picker-box" hidden>
+              <div class="picker-head">
+                <input type="search" id="voice-picker-filter" placeholder="输入关键词筛选音色…">
+                <button type="button" class="sm" id="btn-close-voice-picker">收起</button>
+              </div>
+              <select id="voice-picker-select" size="5"></select>
+              <span class="picker-note" id="voice-picker-note"></span>
+            </div>
             <div class="chips" id="edge-voice-chips" hidden>
               <button type="button" class="chip" data-voice="zh-CN-XiaoxiaoNeural">晓晓(女)</button>
               <button type="button" class="chip" data-voice="zh-CN-YunxiNeural">云希(男)</button>
@@ -314,6 +364,20 @@
               <button type="button" class="chip" data-voice="zh-CN-liaoning-XiaobeiNeural">小北(东北)</button>
               <button type="button" class="chip" data-voice="en-US-JennyNeural">Jenny(EN)</button>
             </div>
+          </div>
+
+          <div class="field" id="wrap-chat-role" hidden>
+            <label for="ed-chat-role"><span>Chat 文本发送方式</span></label>
+            <select id="ed-chat-role">
+              <option value="auto">自动识别（MiMo 走 assistant，其余走 user）</option>
+              <option value="user">标准 user 消息（OpenAI / Fish 兼容）</option>
+              <option value="assistant">assistant 预填朗读（MiMo-V2.5-TTS 等）</option>
+            </select>
+          </div>
+
+          <div class="field" id="wrap-style-prompt" hidden>
+            <label for="ed-style-prompt"><span>风格 / 朗读提示词（可选）</span></label>
+            <input id="ed-style-prompt" type="text" placeholder="如：用温柔自然的语气朗读（留空不传）">
           </div>
 
           <div class="field" id="wrap-format">
@@ -457,6 +521,17 @@
 
 <div class="toast" id="toast" hidden></div>
 
+<div class="modal-backdrop" id="delete-modal" hidden>
+  <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="delete-modal-title">
+    <h3 id="delete-modal-title">确认删除 TTS 来源</h3>
+    <p id="delete-modal-msg">确定要删除这个 TTS 来源吗？</p>
+    <div class="modal-actions">
+      <button type="button" id="btn-cancel-delete">取消</button>
+      <button type="button" class="danger" id="btn-confirm-delete">确认删除</button>
+    </div>
+  </div>
+</div>
+
 <script>
 (() => {
   const token = "__SESSION_TOKEN__";
@@ -467,8 +542,126 @@
   let selectedProfileId = "";
   let editorDirty = false;
   let toastTimer = null;
+  let fetchedModels = [];
+  let fetchedVoices = [];
+  let pendingDeleteId = "";
 
   const $ = (id) => document.getElementById(id);
+
+  function previewEndpointUrl(rawBase, type, autoAppendV1) {
+    const raw = String(rawBase || "").trim().replace(/\/+$/, "");
+    if (!raw || type === "edge") return "";
+    const suffixes = ["/audio/speech", "/chat/completions", "/responses", "/messages", "/tts", "/models"];
+    const hasV1 = (u) => {
+      try { return /(?:^|\/)v1(?:\/|$)/i.test(new URL(u).pathname); }
+      catch { return /(?:^|\/)v1(?:\/|$)/i.test(u); }
+    };
+    const stripSuffix = (u) => {
+      let out = u.replace(/\/+$/, "");
+      for (const s of suffixes) {
+        if (out.toLowerCase().endsWith(s)) return out.slice(0, -s.length).replace(/\/+$/, "");
+      }
+      return out;
+    };
+    if (type === "custom_http") {
+      if (!autoAppendV1) return raw;
+      try {
+        const u = new URL(raw);
+        if ((!u.pathname || u.pathname === "/") && !hasV1(raw)) return `${raw}/v1`;
+      } catch {}
+      return raw;
+    }
+    const map = {
+      fish: "/tts",
+      openai_compat: "/audio/speech",
+      openai_chat: "/chat/completions",
+      openai_responses: "/responses",
+      anthropic_messages: "/messages",
+    };
+    const suffix = map[type] || "";
+    if (!suffix) return raw;
+    if (raw.toLowerCase().endsWith(suffix)) {
+      if (autoAppendV1 && !hasV1(raw)) {
+        return `${raw.slice(0, -suffix.length).replace(/\/+$/, "")}/v1${suffix}`;
+      }
+      return raw;
+    }
+    let prefix = stripSuffix(raw);
+    if (autoAppendV1 && !hasV1(prefix)) prefix = `${prefix}/v1`;
+    return `${prefix}${suffix}`;
+  }
+
+  function refreshUrlPreview() {
+    const type = $("ed-type").value;
+    const raw = $("ed-api-base").value;
+    const autoV1 = $("ed-auto-v1").checked;
+    const resolved = previewEndpointUrl(raw, type, autoV1);
+    $("url-preview").textContent = resolved ? `实际请求：${resolved}` : "";
+  }
+
+  function renderModelPickerOptions(filterText = "") {
+    const sel = $("model-picker-select");
+    const q = filterText.trim().toLowerCase();
+    sel.innerHTML = "";
+    const items = q
+      ? fetchedModels.filter((m) => m.id.toLowerCase().includes(q) || (m.name || "").toLowerCase().includes(q))
+      : fetchedModels;
+    if (!items.length) {
+      const opt = document.createElement("option");
+      opt.disabled = true;
+      opt.textContent = "没有匹配的模型";
+      sel.append(opt);
+      return;
+    }
+    for (const m of items) {
+      const opt = document.createElement("option");
+      opt.value = m.id;
+      opt.textContent = m.name || m.id;
+      if (m.id === $("ed-model").value.trim()) opt.selected = true;
+      sel.append(opt);
+    }
+  }
+
+  function renderVoicePickerOptions(filterText = "") {
+    const sel = $("voice-picker-select");
+    const q = filterText.trim().toLowerCase();
+    sel.innerHTML = "";
+    const items = q
+      ? fetchedVoices.filter((v) => v.id.toLowerCase().includes(q) || (v.name || "").toLowerCase().includes(q) || (v.group || "").toLowerCase().includes(q))
+      : fetchedVoices;
+    if (!items.length) {
+      const opt = document.createElement("option");
+      opt.disabled = true;
+      opt.textContent = "没有匹配的音色";
+      sel.append(opt);
+      return;
+    }
+    const groups = new Map();
+    for (const v of items) {
+      const g = v.group || "可选音色";
+      if (!groups.has(g)) groups.set(g, []);
+      groups.get(g).push(v);
+    }
+    for (const [gName, gItems] of groups.entries()) {
+      const og = document.createElement("optgroup");
+      og.label = gName;
+      for (const v of gItems) {
+        const opt = document.createElement("option");
+        opt.value = v.id;
+        opt.textContent = v.name || v.id;
+        if (v.id === $("ed-voice").value.trim()) opt.selected = true;
+        og.append(opt);
+      }
+      sel.append(og);
+    }
+  }
+
+  function hidePickers() {
+    $("model-picker-box").hidden = true;
+    $("voice-picker-box").hidden = true;
+    $("model-picker-filter").value = "";
+    $("voice-picker-filter").value = "";
+  }
 
   function showToast(msg, isError = false) {
     const el = $("toast");
@@ -753,13 +946,17 @@
     const isEdge = type === "edge";
     const isCustom = type === "custom_http";
     const isFish = type === "fish";
+    const isChat = type === "openai_chat";
+    const supportsStyle = isChat || type === "openai_responses" || type === "anthropic_messages";
 
     $("wrap-api-base").hidden = isEdge;
     $("wrap-api-key").hidden = isEdge;
     $("wrap-api-key-env").hidden = isEdge;
     $("wrap-model").hidden = isEdge;
     $("wrap-format").hidden = isEdge;
-    $("wrap-speed").hidden = isEdge;
+    $("wrap-speed").hidden = isEdge || supportsStyle;
+    $("wrap-chat-role").hidden = !isChat;
+    $("wrap-style-prompt").hidden = !supportsStyle;
     $("wrap-edge-rate").hidden = !isEdge;
     $("wrap-edge-pitch").hidden = !isEdge;
     $("edge-voice-chips").hidden = !isEdge;
@@ -770,16 +967,34 @@
     $("wrap-body").hidden = isEdge;
 
     if (isFish) {
-      $("hint-api-base").textContent = "默认 https://api.fish.audio/v1/tts";
-      $("hint-model").textContent = "免费锁死填 s3-pro-free（$0 不扣余额）";
+      $("hint-api-base").textContent = "填 https://api.fish.audio 即可";
+      $("hint-model").textContent = "免费填 s3-pro-free（$0）";
       $("lbl-voice").textContent = "音色 ID（reference_id）";
-      $("hint-voice").textContent = "Fish 音色页 URL 末尾 32 位 ID";
+      $("hint-voice").textContent = "可点获取音色直接选";
       $("lbl-body").textContent = "额外请求体参数（JSON，可选）";
     } else if (type === "openai_compat") {
-      $("hint-api-base").textContent = "填 /v1 或 /v1/audio/speech 均可";
-      $("hint-model").textContent = "如 FunAudioLLM/CosyVoice2-0.5B 或 fish-audio/s3-pro-free";
+      $("hint-api-base").textContent = "支持域名、/v1 或完整路径";
+      $("hint-model").textContent = "填 API 和 Key 后可点获取模型";
       $("lbl-voice").textContent = "音色（voice）";
-      $("hint-voice").textContent = "按对应服务商填写";
+      $("hint-voice").textContent = "可点获取音色选择";
+      $("lbl-body").textContent = "额外请求体参数（JSON，可选）";
+    } else if (isChat) {
+      $("hint-api-base").textContent = "适配 MiMo-V2.5-TTS / OpenAI 音频对话";
+      $("hint-model").textContent = "如 mimo-v2.5-tts / gpt-4o-audio-preview";
+      $("lbl-voice").textContent = "音色（audio.voice）";
+      $("hint-voice").textContent = "可点获取音色选择";
+      $("lbl-body").textContent = "额外请求体参数（JSON，可选）";
+    } else if (type === "openai_responses") {
+      $("hint-api-base").textContent = "OpenAI Responses 接口 (/responses)";
+      $("hint-model").textContent = "填 API 和 Key 后可点获取模型";
+      $("lbl-voice").textContent = "音色（audio.voice）";
+      $("hint-voice").textContent = "可点获取音色选择";
+      $("lbl-body").textContent = "额外请求体参数（JSON，可选）";
+    } else if (type === "anthropic_messages") {
+      $("hint-api-base").textContent = "Anthropic Messages (/messages)";
+      $("hint-model").textContent = "填 API 和 Key 后可点获取模型";
+      $("lbl-voice").textContent = "音色（audio.voice，可选）";
+      $("hint-voice").textContent = "";
       $("lbl-body").textContent = "额外请求体参数（JSON，可选）";
     } else if (isCustom) {
       $("hint-api-base").textContent = "支持 ${text} ${model} ${voice} ${api_key}";
@@ -789,16 +1004,19 @@
       $("lbl-body").textContent = "请求体模板 JSON（支持 ${text} / ${model} / ${voice} / ${api_key}）";
     } else {
       $("lbl-voice").textContent = "微软神经网络音色";
-      $("hint-voice").textContent = "完全免费，无需 API Key";
+      $("hint-voice").textContent = "免费无需 Key，可点获取音色";
     }
+    refreshUrlPreview();
   }
 
   function loadProfileIntoEditor(p) {
     if (!p) return;
+    hidePickers();
     $("ed-id-label").textContent = `ID: ${p.id}`;
     $("ed-name").value = p.name || "";
     $("ed-type").value = p.type || "openai_compat";
     $("ed-api-base").value = p.apiBase || "";
+    $("ed-auto-v1").checked = p.autoAppendV1 !== false;
     $("ed-api-key").value = p.apiKey || "";
     $("ed-api-key").type = "password";
     $("btn-toggle-key").textContent = "显示";
@@ -807,6 +1025,8 @@
     $("ed-voice").value = p.voice || "";
     $("ed-format").value = p.format || "mp3";
     $("ed-speed").value = p.speed ?? 1.0;
+    $("ed-chat-role").value = p.chatTextRole || "auto";
+    $("ed-style-prompt").value = p.stylePrompt || "";
     $("ed-rate").value = p.rate || "+0%";
     $("ed-pitch").value = p.pitch || "+0Hz";
     $("ed-method").value = p.method || "POST";
@@ -850,6 +1070,7 @@
         ...base,
         method: $("ed-method").value,
         apiBase: $("ed-api-base").value.trim(),
+        autoAppendV1: $("ed-auto-v1").checked,
         apiKey: $("ed-api-key").value.trim(),
         apiKeyEnv: $("ed-api-key-env").value.trim(),
         model: $("ed-model").value.trim(),
@@ -863,10 +1084,13 @@
     return {
       ...base,
       apiBase: $("ed-api-base").value.trim(),
+      autoAppendV1: $("ed-auto-v1").checked,
       apiKey: $("ed-api-key").value.trim(),
       apiKeyEnv: $("ed-api-key-env").value.trim(),
       model: $("ed-model").value.trim(),
       speed: Number($("ed-speed").value) || 1.0,
+      chatTextRole: $("ed-chat-role").value || "auto",
+      stylePrompt: $("ed-style-prompt").value.trim(),
       extraHeaders: headersObj,
       extraBody: bodyObj,
     };
@@ -996,20 +1220,88 @@
 
   $("ed-type").addEventListener("change", (e) => {
     editorDirty = true;
+    hidePickers();
     const t = e.target.value;
     updateEditorFieldVisibility(t);
     if (t === "fish" && !$("ed-api-base").value.trim()) {
-      $("ed-api-base").value = "https://api.fish.audio/v1/tts";
+      $("ed-api-base").value = "https://api.fish.audio";
       if (!$("ed-model").value.trim()) $("ed-model").value = "s3-pro-free";
     } else if (t === "edge" && !$("ed-voice").value.trim()) {
       $("ed-voice").value = "zh-CN-XiaoxiaoNeural";
     }
+    refreshUrlPreview();
+  });
+
+  $("ed-api-base").addEventListener("input", refreshUrlPreview);
+  $("ed-auto-v1").addEventListener("change", () => {
+    editorDirty = true;
+    refreshUrlPreview();
   });
 
   $("ed-resp-type").addEventListener("change", () => {
     editorDirty = true;
     updateEditorFieldVisibility($("ed-type").value);
   });
+
+  $("btn-fetch-models").addEventListener("click", async () => {
+    const btn = $("btn-fetch-models");
+    btn.disabled = true;
+    btn.textContent = "获取中…";
+    try {
+      const draft = readEditorProfile();
+      const res = await api("/api/profiles/models", { method: "POST", body: { profile: draft } });
+      fetchedModels = Array.isArray(res.models) ? res.models : [];
+      $("model-picker-filter").value = "";
+      renderModelPickerOptions("");
+      $("model-picker-note").textContent = res.note || "";
+      $("model-picker-box").hidden = false;
+      showToast(res.note || `已获取 ${fetchedModels.length} 个模型`);
+    } catch (err) {
+      showToast(err.message, true);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "获取模型";
+    }
+  });
+
+  $("model-picker-filter").addEventListener("input", (e) => renderModelPickerOptions(e.target.value));
+  $("model-picker-select").addEventListener("change", (e) => {
+    if (!e.target.value) return;
+    $("ed-model").value = e.target.value;
+    editorDirty = true;
+    showToast(`已选中模型：${e.target.value}`);
+  });
+  $("btn-close-model-picker").addEventListener("click", () => { $("model-picker-box").hidden = true; });
+
+  $("btn-fetch-voices").addEventListener("click", async () => {
+    const btn = $("btn-fetch-voices");
+    btn.disabled = true;
+    btn.textContent = "获取中…";
+    try {
+      const draft = readEditorProfile();
+      const res = await api("/api/profiles/voices", { method: "POST", body: { profile: draft } });
+      fetchedVoices = Array.isArray(res.voices) ? res.voices : [];
+      $("voice-picker-filter").value = "";
+      renderVoicePickerOptions("");
+      $("voice-picker-note").textContent = res.note || "";
+      $("voice-picker-box").hidden = false;
+      showToast(res.note || `已获取 ${fetchedVoices.length} 个音色`);
+    } catch (err) {
+      showToast(err.message, true);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "获取音色";
+    }
+  });
+
+  $("voice-picker-filter").addEventListener("input", (e) => renderVoicePickerOptions(e.target.value));
+  $("voice-picker-select").addEventListener("change", (e) => {
+    if (!e.target.value) return;
+    $("ed-voice").value = e.target.value;
+    editorDirty = true;
+    showToast(`已选中音色：${e.target.value}`);
+  });
+  $("btn-close-voice-picker").addEventListener("click", () => { $("voice-picker-box").hidden = true; });
 
   $("btn-toggle-key").addEventListener("click", () => {
     const inp = $("ed-api-key");
@@ -1038,12 +1330,15 @@
         name: "新建自定义 TTS",
         type: "openai_compat",
         apiBase: "",
+        autoAppendV1: true,
         apiKey: "",
         apiKeyEnv: "",
         model: "",
         voice: "",
         format: "mp3",
         speed: 1.0,
+        chatTextRole: "auto",
+        stylePrompt: "",
         extraHeaders: {},
         extraBody: {},
       },
@@ -1068,9 +1363,40 @@
     } catch (err) { showToast(err.message, true); }
   });
 
-  $("btn-delete-profile").addEventListener("click", async () => {
+  function openDeleteModal(profile) {
+    if (!profile) return;
+    pendingDeleteId = profile.id;
+    $("delete-modal-msg").textContent = `确定要删除来源「${profile.name}」（${profile.type}）吗？删除后该来源的 API 地址、Key 与音色设置将被永久移除。`;
+    $("delete-modal").hidden = false;
+  }
+
+  function closeDeleteModal() {
+    pendingDeleteId = "";
+    $("delete-modal").hidden = true;
+  }
+
+  $("btn-delete-profile").addEventListener("click", () => {
     if (state.config.profiles.length <= 1) return;
-    const nextProfiles = state.config.profiles.filter((p) => p.id !== selectedProfileId);
+    const target = state.config.profiles.find((p) => p.id === selectedProfileId);
+    openDeleteModal(target);
+  });
+
+  $("btn-cancel-delete").addEventListener("click", closeDeleteModal);
+  $("delete-modal").addEventListener("click", (e) => {
+    if (e.target === $("delete-modal")) closeDeleteModal();
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !$("delete-modal").hidden) closeDeleteModal();
+  });
+
+  $("btn-confirm-delete").addEventListener("click", async () => {
+    if (!pendingDeleteId || state.config.profiles.length <= 1) {
+      closeDeleteModal();
+      return;
+    }
+    const targetId = pendingDeleteId;
+    closeDeleteModal();
+    const nextProfiles = state.config.profiles.filter((p) => p.id !== targetId);
     try {
       state = await api("/api/config", { method: "PUT", body: { profiles: nextProfiles } });
       selectedProfileId = state.config.profiles[0]?.id || "";

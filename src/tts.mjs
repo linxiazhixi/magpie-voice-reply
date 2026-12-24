@@ -1,5 +1,12 @@
-// Multi-provider TTS engine (Fish Audio native, OpenAI-compatible, Custom HTTP,
-// and built-in free Edge-TTS fallback) + silent local playback via ffplay.
+// Multi-provider TTS engine:
+//   - fish               (Fish Audio native /v1/tts)
+//   - openai_compat      (OpenAI TTS /audio/speech)
+//   - openai_chat        (OpenAI / MiMo / Fish /chat/completions audio output)
+//   - openai_responses   (OpenAI /responses audio output)
+//   - anthropic_messages (Anthropic /messages)
+//   - custom_http        (Custom HTTP binary / JSON base64 / JSON URL)
+//   - edge               (Built-in free Microsoft Edge-TTS fallback)
+// Plus model/voice discovery endpoints and silent local playback via ffplay.
 
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -8,6 +15,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const AUDIO_TEMP_DIR = join(tmpdir(), "magpie-voice-reply-audio");
+
+const KNOWN_ENDPOINT_SUFFIXES = [
+  "/audio/speech",
+  "/chat/completions",
+  "/responses",
+  "/messages",
+  "/tts",
+  "/models",
+];
 
 function isObject(v) {
   return v !== null && typeof v === "object" && !Array.isArray(v);
@@ -23,6 +39,82 @@ export function resolveApiKey(profile) {
     if (typeof val === "string" && val.trim()) return val.trim();
   }
   return "";
+}
+
+function stripKnownSuffix(baseUrl) {
+  let out = baseUrl.replace(/\/+$/, "");
+  for (const suffix of KNOWN_ENDPOINT_SUFFIXES) {
+    if (out.toLowerCase().endsWith(suffix)) {
+      out = out.slice(0, -suffix.length).replace(/\/+$/, "");
+      break;
+    }
+  }
+  return out;
+}
+
+function hasV1Segment(urlStr) {
+  try {
+    const parsed = new URL(urlStr);
+    return /(?:^|\/)v1(?:\/|$)/i.test(parsed.pathname);
+  } catch {
+    return /(?:^|\/)v1(?:\/|$)/i.test(urlStr);
+  }
+}
+
+function ensurePrefixWithOptionalV1(rawBase, autoAppendV1) {
+  const cleaned = stripKnownSuffix(String(rawBase || "").trim());
+  if (!cleaned) return "";
+  if (autoAppendV1 && !hasV1Segment(cleaned)) {
+    return `${cleaned}/v1`;
+  }
+  return cleaned;
+}
+
+/**
+ * Resolve final request URL for a profile, respecting `autoAppendV1` without
+ * ever duplicating `/v1` or an already-specified endpoint path.
+ */
+export function resolveEndpointUrl(apiBase, type, autoAppendV1 = true, target = "tts") {
+  const raw = String(apiBase || "").trim().replace(/\/+$/, "");
+  if (!raw) return "";
+
+  if (target === "models") {
+    const prefix = ensurePrefixWithOptionalV1(raw, autoAppendV1);
+    return prefix ? `${prefix}/models` : "";
+  }
+
+  if (type === "custom_http") {
+    if (!autoAppendV1) return raw;
+    try {
+      const parsed = new URL(raw);
+      if ((!parsed.pathname || parsed.pathname === "/") && !hasV1Segment(raw)) {
+        return `${raw}/v1`;
+      }
+    } catch {}
+    return raw;
+  }
+
+  const endpointByType = {
+    fish: "/tts",
+    openai_compat: "/audio/speech",
+    openai_chat: "/chat/completions",
+    openai_responses: "/responses",
+    anthropic_messages: "/messages",
+  };
+  const suffix = endpointByType[type];
+  if (!suffix) return raw;
+
+  // If user already pasted the full endpoint URL (e.g. .../v1/audio/speech or .../chat/completions)
+  if (raw.toLowerCase().endsWith(suffix)) {
+    if (autoAppendV1 && !hasV1Segment(raw)) {
+      const prefix = raw.slice(0, -suffix.length).replace(/\/+$/, "");
+      return `${prefix}/v1${suffix}`;
+    }
+    return raw;
+  }
+
+  const prefix = ensurePrefixWithOptionalV1(raw, autoAppendV1);
+  return `${prefix}${suffix}`;
 }
 
 function interpolateTemplate(node, vars) {
@@ -56,12 +148,111 @@ function getByDotPath(obj, dotPath) {
   return cur;
 }
 
-function normalizeOpenAiSpeechUrl(rawBase) {
-  const trimmed = String(rawBase || "").trim().replace(/\/+$/, "");
-  if (!trimmed) return "";
-  if (/\/audio\/speech$/i.test(trimmed)) return trimmed;
-  if (/\/v1$/i.test(trimmed)) return `${trimmed}/audio/speech`;
-  return trimmed;
+function extFromFormat(fmt) {
+  const f = String(fmt || "mp3").toLowerCase();
+  if (f === "wav") return "wav";
+  if (f === "opus") return "opus";
+  if (f === "pcm" || f === "pcm16") return "wav";
+  return "mp3";
+}
+
+function decodeBase64Audio(rawStr) {
+  const cleaned = String(rawStr || "").trim().replace(/^data:audio\/([^;]+);base64,/i, "");
+  if (!cleaned) return null;
+  const buf = Buffer.from(cleaned, "base64");
+  return buf.length >= 64 ? buf : null;
+}
+
+/**
+ * Extract audio buffer or downloadable URL from Chat Completions / Responses /
+ * Anthropic Messages JSON payloads.
+ */
+export function extractAudioFromJson(data) {
+  if (!isObject(data)) return null;
+
+  // 1. OpenAI Chat Completions / MiMo-V2.5-TTS / Fish compat
+  const msg = data.choices?.[0]?.message;
+  if (isObject(msg)) {
+    if (isObject(msg.audio)) {
+      if (typeof msg.audio.data === "string" && msg.audio.data.length > 32) {
+        const buf = decodeBase64Audio(msg.audio.data);
+        if (buf) return { buffer: buf, format: msg.audio.format };
+      }
+      if (typeof msg.audio.url === "string" && /^https?:\/\//i.test(msg.audio.url)) {
+        return { url: msg.audio.url, format: msg.audio.format };
+      }
+    }
+    if (Array.isArray(msg.content)) {
+      for (const part of msg.content) {
+        if (!isObject(part)) continue;
+        const b64 = part.audio?.data || part.input_audio?.data || part.output_audio?.data || part.source?.data || (String(part.type || "").includes("audio") ? part.data : "");
+        if (typeof b64 === "string" && b64.length > 32) {
+          const buf = decodeBase64Audio(b64);
+          if (buf) return { buffer: buf, format: part.audio?.format || part.format };
+        }
+      }
+    }
+    if (typeof msg.content === "string") {
+      const m = msg.content.match(/data:audio\/([a-z0-9]+);base64,([A-Za-z0-9+/=\s]+)/i);
+      if (m) {
+        const buf = decodeBase64Audio(m[2].replace(/\s+/g, ""));
+        if (buf) return { buffer: buf, format: m[1] };
+      }
+    }
+  }
+
+  // 2. OpenAI Responses API: output[].content[]
+  if (Array.isArray(data.output)) {
+    for (const item of data.output) {
+      if (!isObject(item)) continue;
+      if (isObject(item.audio) && typeof item.audio.data === "string") {
+        const buf = decodeBase64Audio(item.audio.data);
+        if (buf) return { buffer: buf, format: item.audio.format };
+      }
+      if (Array.isArray(item.content)) {
+        for (const c of item.content) {
+          if (!isObject(c)) continue;
+          const b64 = c.audio?.data || c.output_audio?.data || (String(c.type || "").includes("audio") ? (c.data || c.audio) : "");
+          if (typeof b64 === "string" && b64.length > 32) {
+            const buf = decodeBase64Audio(b64);
+            if (buf) return { buffer: buf, format: c.format || c.audio?.format };
+          }
+        }
+      }
+    }
+  }
+
+  // 3. Anthropic Messages API: content[]
+  if (Array.isArray(data.content)) {
+    for (const block of data.content) {
+      if (!isObject(block)) continue;
+      const b64 = block.audio?.data || block.source?.data || (String(block.type || "").includes("audio") ? block.data : "");
+      if (typeof b64 === "string" && b64.length > 32) {
+        const buf = decodeBase64Audio(b64);
+        if (buf) return { buffer: buf, format: block.format || block.audio?.format };
+      }
+      if (typeof block.text === "string") {
+        const m = block.text.match(/data:audio\/([a-z0-9]+);base64,([A-Za-z0-9+/=\s]+)/i);
+        if (m) {
+          const buf = decodeBase64Audio(m[2].replace(/\s+/g, ""));
+          if (buf) return { buffer: buf, format: m[1] };
+        }
+      }
+    }
+  }
+
+  // 4. Generic top-level audio fields
+  const topB64 = (isObject(data.audio) ? data.audio.data : data.audio) || data.data?.audio;
+  if (typeof topB64 === "string" && topB64.length > 32 && !/^https?:\/\//i.test(topB64)) {
+    const buf = decodeBase64Audio(topB64);
+    if (buf) return { buffer: buf, format: data.audio?.format || data.format };
+  }
+  const topUrl = (isObject(data.audio) ? data.audio.url : "") || data.audio_url || data.data?.audio_url;
+  if (typeof topUrl === "string" && /^https?:\/\//i.test(topUrl)) {
+    return { url: topUrl, format: data.format };
+  }
+
+  return null;
 }
 
 async function fetchWithTimeout(url, init, timeoutMs = 25_000, signal) {
@@ -83,12 +274,36 @@ async function fetchWithTimeout(url, init, timeoutMs = 25_000, signal) {
   }
 }
 
+async function extractAudioFromResponse(res, fallbackFormat, signal, label) {
+  const ct = String(res.headers.get("content-type") || "").toLowerCase();
+  if (ct.includes("application/json")) {
+    const data = await res.json();
+    const extracted = extractAudioFromJson(data);
+    if (!extracted) {
+      throw new Error(`${label} 返回的 JSON 中未找到音频数据（请确认所选模型支持音频输出）`);
+    }
+    if (extracted.buffer) {
+      return { buffer: extracted.buffer, ext: extFromFormat(extracted.format || fallbackFormat) };
+    }
+    if (extracted.url) {
+      const aRes = await fetchWithTimeout(extracted.url, { method: "GET" }, 25_000, signal);
+      if (!aRes.ok) throw new Error(`下载音频 URL 失败 HTTP ${aRes.status}`);
+      const buf = Buffer.from(await aRes.arrayBuffer());
+      if (buf.length < 64) throw new Error(`${label} 音频链接返回空数据`);
+      return { buffer: buf, ext: extFromFormat(extracted.format || fallbackFormat) };
+    }
+  }
+  const buf = Buffer.from(await res.arrayBuffer());
+  if (buf.length < 128) throw new Error(`${label} 返回了空音频`);
+  return { buffer: buf, ext: extFromFormat(fallbackFormat) };
+}
+
 async function synthesizeFish(profile, text, signal) {
   const apiKey = resolveApiKey(profile);
   if (!apiKey) {
     throw new Error("Fish Audio 缺少 API Key（请在配置中填写或设置环境变量）");
   }
-  const url = (profile.apiBase || "https://api.fish.audio/v1/tts").trim();
+  const url = resolveEndpointUrl(profile.apiBase || "https://api.fish.audio", "fish", profile.autoAppendV1 !== false, "tts");
   const model = (profile.model || "s3-pro-free").trim();
   const format = profile.format || "mp3";
   const body = {
@@ -110,17 +325,15 @@ async function synthesizeFish(profile, text, signal) {
     body: JSON.stringify(body),
   }, 25_000, signal);
   if (!res.ok) {
-    const errText = (await res.text().catch(() => "")).slice(0, 200);
+    const errText = (await res.text().catch(() => "")).slice(0, 220);
     throw new Error(`Fish Audio HTTP ${res.status}: ${errText || res.statusText}`);
   }
-  const buf = Buffer.from(await res.arrayBuffer());
-  if (buf.length < 128) throw new Error("Fish Audio 返回了空音频");
-  return { buffer: buf, ext: format === "wav" ? "wav" : format === "opus" ? "opus" : "mp3" };
+  return extractAudioFromResponse(res, format, signal, "Fish Audio");
 }
 
 async function synthesizeOpenAiCompat(profile, text, signal) {
-  const url = normalizeOpenAiSpeechUrl(profile.apiBase);
-  if (!url) throw new Error("未填写 OpenAI 兼容 TTS 的 API 地址");
+  const url = resolveEndpointUrl(profile.apiBase, "openai_compat", profile.autoAppendV1 !== false, "tts");
+  if (!url) throw new Error("未填写 OpenAI TTS 的 API 地址");
   const apiKey = resolveApiKey(profile);
   const format = profile.format || "mp3";
   const headers = {
@@ -142,16 +355,129 @@ async function synthesizeOpenAiCompat(profile, text, signal) {
     body: JSON.stringify(body),
   }, 25_000, signal);
   if (!res.ok) {
-    const errText = (await res.text().catch(() => "")).slice(0, 200);
-    throw new Error(`OpenAI 兼容 TTS HTTP ${res.status}: ${errText || res.statusText}`);
+    const errText = (await res.text().catch(() => "")).slice(0, 220);
+    throw new Error(`OpenAI TTS HTTP ${res.status}: ${errText || res.statusText}`);
   }
-  const buf = Buffer.from(await res.arrayBuffer());
-  if (buf.length < 128) throw new Error("TTS 接口返回了空音频");
-  return { buffer: buf, ext: format === "wav" ? "wav" : format === "opus" ? "opus" : "mp3" };
+  return extractAudioFromResponse(res, format, signal, "OpenAI TTS");
+}
+
+async function synthesizeOpenAiChat(profile, text, signal) {
+  const url = resolveEndpointUrl(profile.apiBase, "openai_chat", profile.autoAppendV1 !== false, "tts");
+  if (!url) throw new Error("未填写 OpenAI Chat Completions 的 API 地址");
+  const apiKey = resolveApiKey(profile);
+  const model = (profile.model || "").trim();
+  const format = profile.format || "mp3";
+  const headers = {
+    "Content-Type": "application/json",
+    ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+    ...(isObject(profile.extraHeaders) ? profile.extraHeaders : {}),
+  };
+
+  // Detect MiMo-V2.5-TTS style (target speech goes in assistant message) vs standard OpenAI audio chat
+  const roleSetting = profile.chatTextRole || "auto";
+  const useAssistantRole = roleSetting === "assistant" || (roleSetting === "auto" && /mimo/i.test(model));
+
+  const messages = useAssistantRole
+    ? [
+        ...(profile.stylePrompt ? [{ role: "user", content: profile.stylePrompt }] : [{ role: "user", content: "" }]),
+        { role: "assistant", content: text },
+      ]
+    : [
+        ...(profile.stylePrompt ? [{ role: "system", content: profile.stylePrompt }] : []),
+        { role: "user", content: text },
+      ];
+
+  const audioObj = {
+    format,
+    ...(profile.voice ? { voice: profile.voice } : {}),
+  };
+
+  const body = {
+    model: model || "gpt-4o-audio-preview",
+    ...(useAssistantRole ? {} : { modalities: ["text", "audio"] }),
+    audio: audioObj,
+    messages,
+    ...(isObject(profile.extraBody) ? profile.extraBody : {}),
+  };
+
+  const res = await fetchWithTimeout(url, {
+    method: "POST",
+    headers,
+    body: JSON.stringify(body),
+  }, 30_000, signal);
+  if (!res.ok) {
+    const errText = (await res.text().catch(() => "")).slice(0, 220);
+    throw new Error(`Chat Completions TTS HTTP ${res.status}: ${errText || res.statusText}`);
+  }
+  return extractAudioFromResponse(res, format, signal, "Chat Completions");
+}
+
+async function synthesizeOpenAiResponses(profile, text, signal) {
+  const url = resolveEndpointUrl(profile.apiBase, "openai_responses", profile.autoAppendV1 !== false, "tts");
+  if (!url) throw new Error("未填写 OpenAI Responses 的 API 地址");
+  const apiKey = resolveApiKey(profile);
+  const format = profile.format || "mp3";
+  const headers = {
+    "Content-Type": "application/json",
+    ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+    ...(isObject(profile.extraHeaders) ? profile.extraHeaders : {}),
+  };
+  const body = {
+    model: profile.model || "gpt-4o-audio-preview",
+    modalities: ["text", "audio"],
+    audio: {
+      format,
+      ...(profile.voice ? { voice: profile.voice } : {}),
+    },
+    ...(profile.stylePrompt ? { instructions: profile.stylePrompt } : {}),
+    input: text,
+    ...(isObject(profile.extraBody) ? profile.extraBody : {}),
+  };
+  const res = await fetchWithTimeout(url, {
+    method: "POST",
+    headers,
+    body: JSON.stringify(body),
+  }, 30_000, signal);
+  if (!res.ok) {
+    const errText = (await res.text().catch(() => "")).slice(0, 220);
+    throw new Error(`Responses TTS HTTP ${res.status}: ${errText || res.statusText}`);
+  }
+  return extractAudioFromResponse(res, format, signal, "OpenAI Responses");
+}
+
+async function synthesizeAnthropicMessages(profile, text, signal) {
+  const url = resolveEndpointUrl(profile.apiBase, "anthropic_messages", profile.autoAppendV1 !== false, "tts");
+  if (!url) throw new Error("未填写 Anthropic Messages 的 API 地址");
+  const apiKey = resolveApiKey(profile);
+  const format = profile.format || "mp3";
+  const headers = {
+    "Content-Type": "application/json",
+    "anthropic-version": "2023-06-01",
+    ...(apiKey ? { "x-api-key": apiKey, Authorization: `Bearer ${apiKey}` } : {}),
+    ...(isObject(profile.extraHeaders) ? profile.extraHeaders : {}),
+  };
+  const body = {
+    model: profile.model || "",
+    max_tokens: 1024,
+    ...(profile.stylePrompt ? { system: profile.stylePrompt } : {}),
+    messages: [{ role: "user", content: text }],
+    ...(profile.voice || format ? { audio: { format, ...(profile.voice ? { voice: profile.voice } : {}) } } : {}),
+    ...(isObject(profile.extraBody) ? profile.extraBody : {}),
+  };
+  const res = await fetchWithTimeout(url, {
+    method: "POST",
+    headers,
+    body: JSON.stringify(body),
+  }, 30_000, signal);
+  if (!res.ok) {
+    const errText = (await res.text().catch(() => "")).slice(0, 220);
+    throw new Error(`Anthropic Messages HTTP ${res.status}: ${errText || res.statusText}`);
+  }
+  return extractAudioFromResponse(res, format, signal, "Anthropic Messages");
 }
 
 async function synthesizeCustomHttp(profile, text, signal) {
-  const url = String(profile.apiBase || "").trim();
+  const url = resolveEndpointUrl(profile.apiBase, "custom_http", profile.autoAppendV1 !== false, "tts");
   if (!url) throw new Error("自定义 HTTP TTS 未填写请求 URL");
   const apiKey = resolveApiKey(profile);
   const format = profile.format || "mp3";
@@ -179,7 +505,7 @@ async function synthesizeCustomHttp(profile, text, signal) {
   }
   const res = await fetchWithTimeout(resolvedUrl, init, 25_000, signal);
   if (!res.ok) {
-    const errText = (await res.text().catch(() => "")).slice(0, 200);
+    const errText = (await res.text().catch(() => "")).slice(0, 220);
     throw new Error(`自定义 TTS HTTP ${res.status}: ${errText || res.statusText}`);
   }
   const responseType = profile.responseType || "binary";
@@ -193,8 +519,7 @@ async function synthesizeCustomHttp(profile, text, signal) {
       throw new Error(`自定义 TTS 响应中未找到字段 ${profile.responseField || "audio"}`);
     }
     if (responseType === "json_base64") {
-      const cleaned = fieldVal.replace(/^data:audio\/[^;]+;base64,/, "");
-      buf = Buffer.from(cleaned, "base64");
+      buf = decodeBase64Audio(fieldVal);
     } else if (responseType === "json_url") {
       const audioRes = await fetchWithTimeout(fieldVal, { method: "GET" }, 25_000, signal);
       if (!audioRes.ok) throw new Error(`拉取音频 URL 失败 HTTP ${audioRes.status}`);
@@ -202,7 +527,7 @@ async function synthesizeCustomHttp(profile, text, signal) {
     }
   }
   if (!buf || buf.length < 128) throw new Error("自定义 TTS 返回了空音频");
-  return { buffer: buf, ext: format === "wav" ? "wav" : format === "opus" ? "opus" : "mp3" };
+  return { buffer: buf, ext: extFromFormat(format) };
 }
 
 function findPythonExecutable() {
@@ -280,6 +605,272 @@ async function synthesizeEdgeTts(profile, text, outPath, signal) {
   });
 }
 
+// --- Model & Voice Discovery ---
+
+export async function fetchModelsForProfile(profile) {
+  const type = profile?.type || "openai_compat";
+  if (type === "edge") {
+    return {
+      ok: true,
+      url: "",
+      models: [],
+      note: "Edge-TTS 不需要模型名，请直接点击「获取音色」选择微软声音。",
+    };
+  }
+  if (type === "fish") {
+    return {
+      ok: true,
+      url: resolveEndpointUrl(profile.apiBase || "https://api.fish.audio", "fish", profile.autoAppendV1 !== false, "tts"),
+      models: [
+        { id: "s3-pro-free", name: "s3-pro-free（官方免费层 $0，推荐）" },
+        { id: "s3-pro", name: "s3-pro（旗舰按量付费）" },
+        { id: "s2.1-pro-free", name: "s2.1-pro-free（旧版免费层）" },
+        { id: "s2.1-pro", name: "s2.1-pro（旧版按量付费）" },
+        { id: "drama-3", name: "drama-3（演绎表达模型）" },
+      ],
+      note: "已列出 Fish Audio 原生接口可用模型（默认推荐 s3-pro-free 不扣余额）。",
+    };
+  }
+
+  const url = resolveEndpointUrl(profile.apiBase, type, profile.autoAppendV1 !== false, "models");
+  if (!url) throw new Error("请先填写 API 地址");
+  const apiKey = resolveApiKey(profile);
+  const headers = {
+    ...(type === "anthropic_messages" ? { "anthropic-version": "2023-06-01" } : {}),
+    ...(apiKey
+      ? (type === "anthropic_messages"
+          ? { "x-api-key": apiKey, Authorization: `Bearer ${apiKey}` }
+          : { Authorization: `Bearer ${apiKey}` })
+      : {}),
+    ...(isObject(profile.extraHeaders) ? profile.extraHeaders : {}),
+    ...(isObject(profile.headers) ? interpolateTemplate(profile.headers, { api_key: apiKey }) : {}),
+  };
+
+  const res = await fetchWithTimeout(url, { method: "GET", headers }, 15_000);
+  if (!res.ok) {
+    const errText = (await res.text().catch(() => "")).slice(0, 180);
+    throw new Error(`拉取模型列表失败 HTTP ${res.status} (${url}): ${errText || res.statusText}`);
+  }
+  const data = await res.json();
+  const list = Array.isArray(data?.data) ? data.data
+    : Array.isArray(data?.models) ? data.models
+    : Array.isArray(data) ? data
+    : [];
+
+  const seen = new Set();
+  const models = [];
+  for (const item of list) {
+    const id = typeof item === "string" ? item : (item?.id || item?.name || "");
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const label = typeof item === "object" && item?.display_name && item.display_name !== id
+      ? `${id} (${item.display_name})`
+      : id;
+    models.push({ id, name: label });
+  }
+  // Surface TTS/audio/speech models near the top while keeping all models selectable
+  const isTtsLike = (m) => /(tts|speech|audio|voice|cosy|fish|kokoro|orpheus|mimo)/i.test(m.id);
+  models.sort((a, b) => Number(isTtsLike(b)) - Number(isTtsLike(a)) || a.id.localeCompare(b.id));
+
+  return {
+    ok: true,
+    url,
+    models,
+    note: models.length ? `共获取到 ${models.length} 个模型（语音相关模型已置顶）。` : "接口返回成功，但模型列表为空。",
+  };
+}
+
+async function listEdgeVoicesViaPython() {
+  const python = findPythonExecutable();
+  const pyCode = [
+    "import asyncio, json, edge_tts",
+    "async def main():",
+    "    vs = await edge_tts.list_voices()",
+    "    out = [{'id': v['ShortName'], 'locale': v.get('Locale',''), 'gender': v.get('Gender','')} for v in vs]",
+    "    print(json.dumps(out, ensure_ascii=False))",
+    "asyncio.run(main())",
+  ].join("\n");
+  const raw = await new Promise((resolve, reject) => {
+    const child = spawn(python, ["-c", pyCode], { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    const timer = setTimeout(() => { try { child.kill(); } catch {} reject(new Error("获取 Edge 音色超时")); }, 15_000);
+    child.stdout.on("data", (d) => { stdout += d.toString("utf8"); });
+    child.stderr.on("data", (d) => { stderr += d.toString("utf8"); });
+    child.on("error", (err) => { clearTimeout(timer); reject(err); });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      if (code === 0) resolve(stdout);
+      else reject(new Error(`Edge 音色获取失败: ${stderr.slice(0, 180)}`));
+    });
+  });
+  const parsed = JSON.parse(raw);
+  const rank = (loc) => (loc.startsWith("zh-CN") ? 0 : loc.startsWith("zh-") ? 1 : loc.startsWith("en-") ? 2 : loc.startsWith("ja-") ? 3 : 4);
+  parsed.sort((a, b) => rank(a.locale) - rank(b.locale) || a.id.localeCompare(b.id));
+  return parsed.map((v) => ({
+    id: v.id,
+    name: `${v.id} (${v.locale} · ${v.gender === "Female" ? "女" : v.gender === "Male" ? "男" : v.gender})`,
+    group: v.locale.startsWith("zh-") ? "中文音色" : v.locale.startsWith("en-") ? "英文音色" : "其他语言",
+  }));
+}
+
+export async function fetchVoicesForProfile(profile) {
+  const type = profile?.type || "openai_compat";
+
+  if (type === "edge") {
+    const voices = await listEdgeVoicesViaPython();
+    return {
+      ok: true,
+      url: "edge-tts",
+      voices,
+      note: `共获取到 ${voices.length} 个微软免费音色（中文音色已置顶）。`,
+    };
+  }
+
+  const apiKey = resolveApiKey(profile);
+
+  if (type === "fish") {
+    let origin = "https://api.fish.audio";
+    try {
+      if (profile.apiBase) origin = new URL(profile.apiBase).origin;
+    } catch {}
+    const headers = apiKey ? { Authorization: `Bearer ${apiKey}` } : {};
+    const voices = [];
+    const seen = new Set();
+
+    // 1. User's own / cloned voices
+    if (apiKey) {
+      try {
+        const selfRes = await fetchWithTimeout(`${origin}/model?self=true&page_size=50`, { method: "GET", headers }, 12_000);
+        if (selfRes.ok) {
+          const selfJson = await selfRes.json();
+          const items = Array.isArray(selfJson?.items) ? selfJson.items : Array.isArray(selfJson) ? selfJson : [];
+          for (const it of items) {
+            const id = it?._id || it?.id;
+            if (!id || seen.has(id)) continue;
+            seen.add(id);
+            voices.push({ id, name: `${it.title || it.name || id} [${id.slice(0, 8)}…]`, group: "我的音色" });
+          }
+        }
+      } catch {}
+    }
+
+    // 2. Popular public voices
+    try {
+      const pubRes = await fetchWithTimeout(`${origin}/model?page_size=25&sort_by=task_count`, { method: "GET", headers }, 12_000);
+      if (pubRes.ok) {
+        const pubJson = await pubRes.json();
+        const items = Array.isArray(pubJson?.items) ? pubJson.items : Array.isArray(pubJson) ? pubJson : [];
+        for (const it of items) {
+          const id = it?._id || it?.id;
+          if (!id || seen.has(id)) continue;
+          seen.add(id);
+          voices.push({ id, name: `${it.title || it.name || id} [${id.slice(0, 8)}…]`, group: "热门广场音色" });
+        }
+      }
+    } catch {}
+
+    return {
+      ok: true,
+      url: `${origin}/model`,
+      voices,
+      note: voices.length
+        ? `已拉取 ${voices.length} 个 Fish Audio 音色（含你的自建/克隆音色与热门广场音色）。`
+        : "未获取到音色列表，请检查网络或 API Key，也可以直接粘贴 32 位音色 ID。",
+    };
+  }
+
+  // Generic / OpenAI / SiliconFlow / MiMo voice probing + built-in presets
+  const prefix = ensurePrefixWithOptionalV1(profile.apiBase, profile.autoAppendV1 !== false);
+  const headers = {
+    ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+    ...(type === "anthropic_messages" && apiKey ? { "x-api-key": apiKey, "anthropic-version": "2023-06-01" } : {}),
+    ...(isObject(profile.extraHeaders) ? profile.extraHeaders : {}),
+  };
+
+  const voices = [];
+  const seen = new Set();
+  let probedUrl = "";
+
+  if (prefix) {
+    const candidatePaths = ["/audio/voice/list", "/audio/voices", "/voices"];
+    for (const p of candidatePaths) {
+      const target = `${prefix}${p}`;
+      try {
+        const res = await fetchWithTimeout(target, { method: "GET", headers }, 8_000);
+        if (!res.ok) continue;
+        const data = await res.json();
+        const items = Array.isArray(data?.result) ? data.result
+          : Array.isArray(data?.voices) ? data.voices
+          : Array.isArray(data?.data) ? data.data
+          : Array.isArray(data) ? data
+          : [];
+        if (items.length > 0) {
+          probedUrl = target;
+          for (const it of items) {
+            const id = typeof it === "string" ? it : (it?.uri || it?.voice_id || it?.id || it?.name || "");
+            if (!id || seen.has(id)) continue;
+            seen.add(id);
+            const label = typeof it === "object"
+              ? (it.customName || it.name || it.title || id)
+              : id;
+            voices.push({ id, name: label === id ? id : `${label} (${id})`, group: "服务端返回音色" });
+          }
+          break;
+        }
+      } catch {}
+    }
+  }
+
+  // Smart preset suggestions for well-known providers whose API doesn't list built-in voices
+  const baseLow = String(profile.apiBase || "").toLowerCase();
+  const modelLow = String(profile.model || "").toLowerCase();
+  const addPreset = (id, name, group) => {
+    if (seen.has(id)) return;
+    seen.add(id);
+    voices.push({ id, name, group });
+  };
+
+  if (modelLow.includes("mimo") || baseLow.includes("xiaomimimo")) {
+    for (const [id, desc] of [
+      ["mimo_default", "mimo_default（默认）"],
+      ["茉莉", "茉莉（女声）"],
+      ["冰糖", "冰糖（甜美）"],
+      ["苏打", "苏打（清爽）"],
+      ["白桦", "白桦（沉稳）"],
+      ["Mia", "Mia（英文女声）"],
+      ["Chloe", "Chloe（英文女声）"],
+      ["Milo", "Milo（英文男声）"],
+      ["Dean", "Dean（英文男声）"],
+    ]) addPreset(id, desc, "MiMo 预置音色");
+  } else if (baseLow.includes("siliconflow") || modelLow.includes("cosyvoice") || modelLow.includes("moondream") || modelLow.includes("index")) {
+    const m = profile.model || "FunAudioLLM/CosyVoice2-0.5B";
+    for (const [v, desc] of [
+      ["alex", "alex（沉稳男声）"],
+      ["benjamin", "benjamin（低沉男声）"],
+      ["charles", "charles（磁性男声）"],
+      ["david", "david（欢快男声）"],
+      ["anna", "anna（沉稳女声）"],
+      ["bella", "bella（激情女声）"],
+      ["claire", "claire（温柔女声）"],
+      ["diana", "diana（欢快女声）"],
+    ]) addPreset(`${m}:${v}`, desc, "硅基流动预置音色");
+  } else if (voices.length === 0) {
+    for (const v of ["alloy", "ash", "ballad", "coral", "echo", "fable", "nova", "onyx", "sage", "shimmer", "verse"]) {
+      addPreset(v, v, "OpenAI 常见预置音色");
+    }
+  }
+
+  return {
+    ok: true,
+    url: probedUrl || prefix,
+    voices,
+    note: probedUrl
+      ? `已从 ${probedUrl} 拉取音色，并附加常用预置音色供选择。`
+      : "该服务商未提供公开音色列表接口，已为你列出匹配的预置音色（也可直接手填自定义音色 ID）。",
+  };
+}
+
 export async function synthesizeToFile(profile, text, signal) {
   mkdirSync(AUDIO_TEMP_DIR, { recursive: true });
   const id = randomBytes(6).toString("hex");
@@ -291,6 +882,12 @@ export async function synthesizeToFile(profile, text, signal) {
   let result;
   if (profile.type === "fish") {
     result = await synthesizeFish(profile, text, signal);
+  } else if (profile.type === "openai_chat") {
+    result = await synthesizeOpenAiChat(profile, text, signal);
+  } else if (profile.type === "openai_responses") {
+    result = await synthesizeOpenAiResponses(profile, text, signal);
+  } else if (profile.type === "anthropic_messages") {
+    result = await synthesizeAnthropicMessages(profile, text, signal);
   } else if (profile.type === "custom_http") {
     result = await synthesizeCustomHttp(profile, text, signal);
   } else {
@@ -355,7 +952,6 @@ export function createVoiceEngine({ store, onStateChange } = {}) {
       job.controller.signal.addEventListener("abort", onAbort, { once: true });
 
       child.on("error", async () => {
-        // Fallback to PowerShell MediaPlayer if ffplay is unavailable on PATH
         job.controller.signal.removeEventListener("abort", onAbort);
         if (job.controller.signal.aborted) return resolve();
         try {
@@ -516,7 +1112,6 @@ export function createVoiceEngine({ store, onStateChange } = {}) {
     const cfg = store.getConfig();
     const shouldInterrupt = force || cfg.multiAgentMode === "interrupt" || (cfg.multiAgentMode === "only_foreground" && cfg.interruptPrevious);
     if (shouldInterrupt) {
-      // Drop pending older items and stop current playback immediately
       for (const item of queue) item.resolve?.({ ok: false, aborted: true });
       queue = [];
       killCurrentPlayback();

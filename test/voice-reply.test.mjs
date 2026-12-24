@@ -8,7 +8,7 @@ import { createVoiceStore } from "../src/store.mjs";
 import { createVoiceHooks } from "../src/hooks.mjs";
 import { createAntigravityWatcher } from "../src/agy-watcher.mjs";
 import { createVoiceServer } from "../src/server.mjs";
-import { synthesizeToFile } from "../src/tts.mjs";
+import { fetchModelsForProfile, fetchVoicesForProfile, resolveEndpointUrl, synthesizeToFile } from "../src/tts.mjs";
 
 const tempDirs = [];
 function makeTempDir() {
@@ -383,6 +383,126 @@ describe("server API & custom TTS synthesis", () => {
       }, "测试自定义协议");
       expect(f3.endsWith(".mp3")).toBe(true);
       rmSync(f3, { force: true });
+    } finally {
+      mock.stop(true);
+    }
+  });
+
+  test("resolves /v1 automatically without duplicating and supports disabling autoAppendV1", () => {
+    expect(resolveEndpointUrl("https://api.example.com", "openai_compat", true, "tts"))
+      .toBe("https://api.example.com/v1/audio/speech");
+    expect(resolveEndpointUrl("https://api.example.com/v1", "openai_compat", true, "tts"))
+      .toBe("https://api.example.com/v1/audio/speech");
+    expect(resolveEndpointUrl("https://api.fish.audio/compat/v1", "openai_chat", true, "tts"))
+      .toBe("https://api.fish.audio/compat/v1/chat/completions");
+    expect(resolveEndpointUrl("https://api.siliconflow.cn/v1/audio/speech", "openai_compat", true, "tts"))
+      .toBe("https://api.siliconflow.cn/v1/audio/speech");
+    expect(resolveEndpointUrl("https://api.siliconflow.cn/v1/audio/speech", "openai_compat", true, "models"))
+      .toBe("https://api.siliconflow.cn/v1/models");
+    expect(resolveEndpointUrl("https://api.example.com/api/v4", "openai_chat", false, "tts"))
+      .toBe("https://api.example.com/api/v4/chat/completions");
+    expect(resolveEndpointUrl("https://api.example.com", "openai_responses", true, "tts"))
+      .toBe("https://api.example.com/v1/responses");
+    expect(resolveEndpointUrl("https://api.example.com", "anthropic_messages", true, "tts"))
+      .toBe("https://api.example.com/v1/messages");
+  });
+
+  test("supports chat/completions (MiMo & OpenAI), responses, anthropic messages, and model/voice fetching", async () => {
+    const fakeWav = Buffer.alloc(256, 0x44);
+    const fakeB64 = fakeWav.toString("base64");
+    const mock = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname === "/v1/models") {
+          return Response.json({
+            data: [{ id: "gpt-5" }, { id: "mimo-v2.5-tts" }, { id: "tts-1" }],
+          });
+        }
+        if (url.pathname === "/v1/audio/voice/list") {
+          return Response.json({
+            result: [{ uri: "custom:alice", customName: "Alice自定义" }],
+          });
+        }
+        if (url.pathname === "/v1/chat/completions") {
+          const body = await req.json();
+          if (body.model === "mimo-v2.5-tts") {
+            expect(body.messages.at(-1).role).toBe("assistant");
+            expect(body.messages.at(-1).content).toBe("你好小米");
+          } else {
+            expect(body.messages.at(-1).role).toBe("user");
+            expect(body.modalities).toEqual(["text", "audio"]);
+          }
+          return Response.json({
+            choices: [{ message: { audio: { data: fakeB64, format: "wav" } } }],
+          });
+        }
+        if (url.pathname === "/v1/responses") {
+          return Response.json({
+            output: [{ type: "message", content: [{ type: "output_audio", audio: { data: fakeB64, format: "mp3" } }] }],
+          });
+        }
+        if (url.pathname === "/v1/messages") {
+          expect(req.headers.get("x-api-key")).toBe("ant-key");
+          expect(req.headers.get("anthropic-version")).toBe("2023-06-01");
+          return Response.json({
+            content: [{ type: "audio", source: { type: "base64", data: fakeB64 }, format: "mp3" }],
+          });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+    try {
+      const base = `http://127.0.0.1:${mock.port}`;
+
+      // Model discovery puts TTS models first
+      const mRes = await fetchModelsForProfile({ type: "openai_chat", apiBase: base, autoAppendV1: true, apiKey: "k" });
+      expect(mRes.ok).toBe(true);
+      expect(mRes.models[0].id).toBe("mimo-v2.5-tts");
+
+      // Voice discovery reads server endpoint
+      const vRes = await fetchVoicesForProfile({ type: "openai_compat", apiBase: base, autoAppendV1: true, apiKey: "k" });
+      expect(vRes.ok).toBe(true);
+      expect(vRes.voices[0].id).toBe("custom:alice");
+
+      // MiMo assistant-role chat/completions synthesis
+      const fMimo = await synthesizeToFile({
+        type: "openai_chat",
+        apiBase: base,
+        autoAppendV1: true,
+        apiKey: "k",
+        model: "mimo-v2.5-tts",
+        voice: "茉莉",
+        format: "wav",
+      }, "你好小米");
+      expect(fMimo.endsWith(".wav")).toBe(true);
+      rmSync(fMimo, { force: true });
+
+      // OpenAI Responses synthesis
+      const fResp = await synthesizeToFile({
+        type: "openai_responses",
+        apiBase: base,
+        autoAppendV1: true,
+        apiKey: "k",
+        model: "gpt-4o-audio-preview",
+        voice: "alloy",
+        format: "mp3",
+      }, "测试 Responses");
+      expect(fResp.endsWith(".mp3")).toBe(true);
+      rmSync(fResp, { force: true });
+
+      // Anthropic Messages synthesis
+      const fAnt = await synthesizeToFile({
+        type: "anthropic_messages",
+        apiBase: base,
+        autoAppendV1: true,
+        apiKey: "ant-key",
+        model: "claude-audio",
+        format: "mp3",
+      }, "测试 Messages");
+      expect(fAnt.endsWith(".mp3")).toBe(true);
+      rmSync(fAnt, { force: true });
     } finally {
       mock.stop(true);
     }

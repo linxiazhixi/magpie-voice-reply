@@ -64,7 +64,8 @@ export const DEFAULT_PROFILES = [
     id: "fish-free",
     name: "Fish Audio（免费 s3-pro-free）",
     type: "fish",
-    apiBase: "https://api.fish.audio/v1/tts",
+    apiBase: "https://api.fish.audio",
+    autoAppendV1: true,
     apiKey: "",
     apiKeyEnv: "FISH_API_KEY",
     model: "s3-pro-free",
@@ -78,7 +79,8 @@ export const DEFAULT_PROFILES = [
     id: "openai-custom",
     name: "自定义 OpenAI 兼容 TTS（硅基流动 / 中转站等）",
     type: "openai_compat",
-    apiBase: "https://api.siliconflow.cn/v1/audio/speech",
+    apiBase: "https://api.siliconflow.cn",
+    autoAppendV1: true,
     apiKey: "",
     apiKeyEnv: "TTS_API_KEY",
     model: "FunAudioLLM/CosyVoice2-0.5B",
@@ -131,9 +133,19 @@ function isObject(v) {
   return v !== null && typeof v === "object" && !Array.isArray(v);
 }
 
+const VALID_PROFILE_TYPES = [
+  "fish",
+  "openai_compat",
+  "openai_chat",
+  "openai_responses",
+  "anthropic_messages",
+  "custom_http",
+  "edge",
+];
+
 function sanitizeProfile(raw, fallbackIndex = 0) {
   if (!isObject(raw)) return null;
-  const type = ["fish", "openai_compat", "custom_http", "edge"].includes(raw.type) ? raw.type : "openai_compat";
+  const type = VALID_PROFILE_TYPES.includes(raw.type) ? raw.type : "openai_compat";
   const id = String(raw.id || `profile-${fallbackIndex + 1}`).trim().replace(/[^a-zA-Z0-9._-]/g, "-").slice(0, 64);
   if (!id) return null;
   const base = {
@@ -151,11 +163,13 @@ function sanitizeProfile(raw, fallbackIndex = 0) {
       pitch: String(raw.pitch || "+0Hz").trim(),
     };
   }
+  const autoAppendV1 = raw.autoAppendV1 !== undefined ? Boolean(raw.autoAppendV1) : true;
   if (type === "custom_http") {
     return {
       ...base,
       method: String(raw.method || "POST").toUpperCase() === "GET" ? "GET" : "POST",
       apiBase: String(raw.apiBase || raw.url || "").trim(),
+      autoAppendV1,
       apiKey: String(raw.apiKey ?? "").trim(),
       apiKeyEnv: String(raw.apiKeyEnv ?? "").trim(),
       model: String(raw.model ?? "").trim(),
@@ -166,13 +180,17 @@ function sanitizeProfile(raw, fallbackIndex = 0) {
       responseField: String(raw.responseField || "audio").trim(),
     };
   }
+  const chatTextRole = ["auto", "user", "assistant"].includes(raw.chatTextRole) ? raw.chatTextRole : "auto";
   return {
     ...base,
-    apiBase: String(raw.apiBase || (type === "fish" ? "https://api.fish.audio/v1/tts" : "")).trim(),
+    apiBase: String(raw.apiBase || (type === "fish" ? "https://api.fish.audio" : "")).trim(),
+    autoAppendV1,
     apiKey: String(raw.apiKey ?? "").trim(),
     apiKeyEnv: String(raw.apiKeyEnv ?? (type === "fish" ? "FISH_API_KEY" : "")).trim(),
     model: String(raw.model ?? (type === "fish" ? "s3-pro-free" : "")).trim(),
     speed: Number.isFinite(Number(raw.speed)) ? Math.min(2.0, Math.max(0.5, Number(raw.speed))) : 1.0,
+    chatTextRole,
+    stylePrompt: String(raw.stylePrompt ?? "").trim(),
     extraHeaders: isObject(raw.extraHeaders) ? raw.extraHeaders : {},
     extraBody: isObject(raw.extraBody) ? raw.extraBody : {},
   };

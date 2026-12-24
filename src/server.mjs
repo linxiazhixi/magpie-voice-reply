@@ -5,6 +5,7 @@ import { randomBytes } from "node:crypto";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { cleanTextForSpeech, normalizeAgentId } from "./text-extractor.mjs";
+import { fetchModelsForProfile, fetchVoicesForProfile } from "./tts.mjs";
 
 const UI_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..", "ui");
 const DEFAULT_PORT = 3488;
@@ -221,6 +222,28 @@ export function createVoiceServer({
           engine.stop();
         }
         return Response.json(buildFullState(), { headers });
+      }
+
+      if (url.pathname === "/api/profiles/models" && request.method === "POST") {
+        if (!hasValidToken(request, uiToken)) return new Response("Forbidden", { status: 403, headers });
+        const body = await request.json().catch(() => ({}));
+        try {
+          const result = await fetchModelsForProfile(body.profile || body);
+          return Response.json(result, { headers });
+        } catch (err) {
+          return Response.json({ ok: false, error: err?.message || String(err) }, { status: 400, headers });
+        }
+      }
+
+      if (url.pathname === "/api/profiles/voices" && request.method === "POST") {
+        if (!hasValidToken(request, uiToken)) return new Response("Forbidden", { status: 403, headers });
+        const body = await request.json().catch(() => ({}));
+        try {
+          const result = await fetchVoicesForProfile(body.profile || body);
+          return Response.json(result, { headers });
+        } catch (err) {
+          return Response.json({ ok: false, error: err?.message || String(err) }, { status: 400, headers });
+        }
       }
 
       if (url.pathname === "/api/stop" && request.method === "POST") {
