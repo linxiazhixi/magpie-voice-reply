@@ -1190,11 +1190,12 @@ export function createVoiceEngine({ store, onStateChange } = {}) {
     }
 
     const cfg = store.getConfig();
-    const shouldInterrupt = force || cfg.multiAgentMode === "interrupt" || (cfg.multiAgentMode === "only_foreground" && cfg.interruptPrevious);
-    if (shouldInterrupt) {
-      for (const item of queue) item.resolve?.({ ok: false, aborted: true });
-      queue = [];
-      killCurrentPlayback();
+    const shouldInterruptAll = force || cfg.multiAgentMode === "interrupt";
+    if (shouldInterruptAll) {
+      stop();
+    } else if (cfg.interruptPrevious) {
+      // Interrupt only the same agent's active/queued playback without disturbing other agents
+      stopAgent(agentId);
     }
 
     return new Promise((resolve) => {

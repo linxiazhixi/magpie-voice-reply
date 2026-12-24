@@ -512,6 +512,13 @@
           </select>
         </div>
         <div class="field">
+          <label for="sel-interrupt-prev">同一 Agent 新回复到来时</label>
+          <select id="sel-interrupt-prev">
+            <option value="interrupt">直接打断上一条，立即朗读新回复（不影响其他 Agent）</option>
+            <option value="continue">继续朗读完上一条，新回复排在后面</option>
+          </select>
+        </div>
+        <div class="field">
           <label for="sel-stop-on-new-msg">发送新消息时的朗读处理</label>
           <select id="sel-stop-on-new-msg">
             <option value="same_agent">仅停止当前发消息的 Agent（不影响其他 Agent 朗读，推荐）</option>
@@ -521,7 +528,6 @@
         </div>
         <label class="switch"><input type="checkbox" id="chk-announce-prefix"><span>排队模式下播报前加 Agent 名称（如「Codex 说：…」）</span></label>
         <label class="switch"><input type="checkbox" id="chk-skip-aux"><span>自动过滤后台辅助请求（标题/分支生成、输入框预测、压缩摘要等）</span></label>
-        <label class="switch"><input type="checkbox" id="chk-interrupt"><span>同一前台窗口内新回复打断上一条语音</span></label>
         <label class="switch"><input type="checkbox" id="chk-skip-tools"><span>跳过纯工具调用轮次（仅读面向人的文字）</span></label>
         <label class="switch"><input type="checkbox" id="chk-strip-code"><span>自动忽略代码块与 Markdown 表格分隔符</span></label>
         <label class="switch"><input type="checkbox" id="chk-strip-urls"><span>自动忽略 URL 链接与本地文件路径</span></label>
@@ -1241,10 +1247,10 @@
     $("num-ball-mr").value = cfg.floatingBall?.marginRight ?? 24;
     $("num-ball-mb").value = cfg.floatingBall?.marginBottom ?? 78;
     $("sel-multi-mode").value = cfg.multiAgentMode || "only_foreground";
+    $("sel-interrupt-prev").value = cfg.interruptPrevious ? "interrupt" : "continue";
     $("sel-stop-on-new-msg").value = ["same_agent", "all", "off"].includes(cfg.stopOnNewMessage) ? cfg.stopOnNewMessage : "same_agent";
     $("chk-announce-prefix").checked = Boolean(cfg.announceAgentPrefix);
     $("chk-skip-aux").checked = cfg.skipAuxiliaryRequests !== false;
-    $("chk-interrupt").checked = Boolean(cfg.interruptPrevious);
     $("chk-skip-tools").checked = Boolean(cfg.skipToolOnlyTurns);
     $("chk-strip-code").checked = Boolean(cfg.stripCodeBlocks);
     $("chk-strip-urls").checked = Boolean(cfg.stripUrls);
@@ -1553,7 +1559,7 @@
           announceAgentPrefix: $("chk-announce-prefix").checked,
           stopOnNewMessage: $("sel-stop-on-new-msg").value,
           skipAuxiliaryRequests: $("chk-skip-aux").checked,
-          interruptPrevious: $("chk-interrupt").checked,
+          interruptPrevious: $("sel-interrupt-prev").value === "interrupt",
           skipToolOnlyTurns: $("chk-skip-tools").checked,
           stripCodeBlocks: $("chk-strip-code").checked,
           stripUrls: $("chk-strip-urls").checked,
@@ -1583,8 +1589,9 @@
     }
   });
   $("sel-multi-mode").addEventListener("change", () => saveBehavior(false));
+  $("sel-interrupt-prev").addEventListener("change", () => saveBehavior(false));
   $("sel-stop-on-new-msg").addEventListener("change", () => saveBehavior(false));
-  for (const id of ["chk-ball-enabled", "chk-announce-prefix", "chk-skip-aux", "chk-interrupt", "chk-skip-tools", "chk-strip-code", "chk-strip-urls"]) {
+  for (const id of ["chk-ball-enabled", "chk-announce-prefix", "chk-skip-aux", "chk-skip-tools", "chk-strip-code", "chk-strip-urls"]) {
     $(id).addEventListener("change", () => saveBehavior(false));
   }
   for (const id of ["num-ball-size", "num-ball-mr", "num-ball-mb", "num-max-chars"]) {
