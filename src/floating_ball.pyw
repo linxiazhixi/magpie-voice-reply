@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """
-Magpie Voice Reply — Windows floating toggle ball with hover-up Replay button.
+Magpie Voice Reply — Windows floating toggle ball with matching circular Replay button.
 
 Managed directly by the Magpie plugin host (no Windows startup entry needed).
 Features:
-  - Per-Monitor DPI aware so positioning stays crisp on 125%/150%/200% displays.
+  - Per-Monitor DPI aware with exact physical pixel sizing and negative-pixel
+    Tkinter fonts so icons and text stay crisp and never clip at 125%/150%/200% scaling.
   - Uses WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST so hovering or
     clicking never steals focus from the active agent window or hides itself.
   - Automatically attaches to the bottom-right corner of whichever *checked*
@@ -12,14 +13,15 @@ Features:
     when switching to an unchecked agent or other apps.
   - Reports the currently active foreground agent back to Magpie so the
     "only_foreground" multi-agent policy speaks solely for the window in focus.
-  - Hovering the ball smoothly floats a compact "↻ 再读" replay button directly
-    above it so missed or muted replies can be replayed with one click.
+  - Hovering the ball smoothly floats a matching circular vector Replay button
+    centered directly above it so missed or muted replies can be replayed with one click.
 """
 
 import argparse
 import ctypes
 from ctypes import wintypes
 import json
+import math
 import os
 import threading
 import time
@@ -61,6 +63,22 @@ class RECT(ctypes.Structure):
         ("right", ctypes.c_long),
         ("bottom", ctypes.c_long),
     ]
+
+
+def get_window_dpi_scale(hwnd):
+    try:
+        dpi = user32.GetDpiForWindow(hwnd)
+        if dpi and dpi >= 72:
+            return max(1.0, min(3.0, dpi / 96.0))
+    except Exception:
+        pass
+    try:
+        dpi = user32.GetDpiForSystem()
+        if dpi and dpi >= 72:
+            return max(1.0, min(3.0, dpi / 96.0))
+    except Exception:
+        pass
+    return 1.0
 
 
 def get_window_rect(hwnd):
@@ -113,24 +131,6 @@ def apply_noactivate_style(win):
         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
     )
     return hwnd
-
-
-def draw_rounded_rect(canvas, x1, y1, x2, y2, r, **kwargs):
-    pts = [
-        x1 + r, y1,
-        x2 - r, y1,
-        x2, y1,
-        x2, y1 + r,
-        x2, y2 - r,
-        x2, y2,
-        x2 - r, y2,
-        x1 + r, y2,
-        x1, y2,
-        x1, y2 - r,
-        x1, y1 + r,
-        x1, y1,
-    ]
-    return canvas.create_polygon(pts, smooth=True, **kwargs)
 
 
 class ProcessCache:
@@ -201,9 +201,6 @@ def match_agent_for_window(pid, proc_name, proc_exe, title, agents, require_atta
 
 class FloatingBallApp:
     TRANSPARENT_BG = "#010203"
-    REPLAY_W = 78
-    REPLAY_H = 30
-    REPLAY_GAP = 8
 
     def __init__(self, base_url, token):
         self.base_url = base_url.rstrip("/")
@@ -218,6 +215,7 @@ class FloatingBallApp:
 
         self.active_agent = None
         self.active_rect = None
+        self.dpi_scale = 1.0
         self.visible = False
         self.last_geom = None
         self.ball_x = 0
@@ -229,7 +227,7 @@ class FloatingBallApp:
         self.last_reported_fg = None
         self.last_fg_report_at = 0.0
 
-        # Hover replay button state
+        # Hover circular Replay button state (Option A: matching circle centered directly above ball)
         self.hover_ball = False
         self.hover_replay = False
         self.replay_visible = False
@@ -245,7 +243,9 @@ class FloatingBallApp:
         self.win_start_x = 0
         self.win_start_y = 0
 
-        self.ball_size = 46
+        self.phys_ball_size = 50
+        self.replay_size = 44
+
         self.root = tk.Tk()
         self.root.overrideredirect(True)
         self.root.attributes("-topmost", True)
@@ -258,8 +258,8 @@ class FloatingBallApp:
 
         self.canvas = tk.Canvas(
             self.root,
-            width=self.ball_size,
-            height=self.ball_size,
+            width=self.phys_ball_size,
+            height=self.phys_ball_size,
             bg=self.TRANSPARENT_BG,
             highlightthickness=0,
             bd=0,
@@ -275,7 +275,7 @@ class FloatingBallApp:
         self.canvas.bind("<Enter>", self.on_ball_enter)
         self.canvas.bind("<Leave>", self.on_ball_leave)
 
-        # Hover-up Replay pill window
+        # Matching circular Replay button floating centered directly above the main ball
         self.replay_win = tk.Toplevel(self.root)
         self.replay_win.overrideredirect(True)
         self.replay_win.attributes("-topmost", True)
@@ -288,8 +288,8 @@ class FloatingBallApp:
 
         self.replay_canvas = tk.Canvas(
             self.replay_win,
-            width=self.REPLAY_W,
-            height=self.REPLAY_H,
+            width=self.replay_size,
+            height=self.replay_size,
             bg=self.TRANSPARENT_BG,
             highlightthickness=0,
             bd=0,
@@ -360,10 +360,11 @@ class FloatingBallApp:
         with self.state_lock:
             return self.state
 
-    def compute_position(self, rect, cfg):
-        size = int(cfg.get("size", 46))
-        margin_r = int(cfg.get("marginRight", 24))
-        margin_b = int(cfg.get("marginBottom", 78))
+    def compute_position(self, rect, cfg, dpi_scale):
+        logical_size = int(cfg.get("size", 46))
+        size = max(36, int(round(logical_size * dpi_scale)))
+        margin_r = int(round(int(cfg.get("marginRight", 24)) * dpi_scale))
+        margin_b = int(round(int(cfg.get("marginBottom", 78)) * dpi_scale))
         left, top, right, bottom = rect
         x = right - size - margin_r
         y = bottom - size - margin_b
@@ -373,71 +374,105 @@ class FloatingBallApp:
         return x, y, size
 
     def compute_replay_target(self):
+        rsize = max(32, int(round(self.phys_ball_size * 0.88)))
+        gap = max(6, int(round(7 * self.dpi_scale)))
         vx1, vy1, vx2, vy2 = get_screen_bounds()
-        rx = self.ball_x + (self.ball_size - self.REPLAY_W) // 2
-        ry = self.ball_y - self.REPLAY_H - self.REPLAY_GAP
+        # Because rsize <= phys_ball_size, centering directly above the main ball
+        # stays perfectly aligned with the ball center even near screen edges.
+        rx = self.ball_x + (self.phys_ball_size - rsize) // 2
+        ry = self.ball_y - rsize - gap
         if ry < vy1 + 4:
-            ry = self.ball_y + self.ball_size + self.REPLAY_GAP
-        rx = max(vx1 + 4, min(rx, vx2 - self.REPLAY_W - 4))
-        ry = max(vy1 + 4, min(ry, vy2 - self.REPLAY_H - 4))
-        return rx, ry
+            ry = self.ball_y + self.phys_ball_size + gap
+        rx = max(vx1 + 4, min(rx, vx2 - rsize - 4))
+        ry = max(vy1 + 4, min(ry, vy2 - rsize - 4))
+        return rx, ry, rsize
 
-    def draw_replay_pill(self):
+    def draw_replay_circle(self, rsize):
+        if rsize != self.replay_size:
+            self.replay_size = rsize
+            self.replay_canvas.configure(width=rsize, height=rsize)
         c = self.replay_canvas
         c.delete("all")
+
         has_reply = bool(self.active_agent and self.active_agent.get("hasLastReply"))
         flashing = time.monotonic() < self.replay_flash_until
 
         if flashing:
-            fill = "#0f766e"
-            outline = "#5eead4"
-            fg = "#ecfeff"
-            label = "↻ 播报中"
+            fill = "#1d4ed8"
+            outline = "#bfdbfe"
+            icon_color = "#eff6ff"
+            label = "播中"
         elif has_reply:
-            fill = "#243632" if self.hover_replay else "#1c242b"
-            outline = "#8cd8ba" if self.hover_replay else "#5aa88c"
-            fg = "#ecfeff" if self.hover_replay else "#d6f5e9"
-            label = "↻ 再次朗读"
+            fill = "#213654" if self.hover_replay else "#1a2639"
+            outline = "#93c5fd" if self.hover_replay else "#60a5fa"
+            icon_color = "#eff6ff" if self.hover_replay else "#93c5fd"
+            label = "重播"
         else:
             fill = "#232730"
             outline = "#4b5563"
-            fg = "#8b93a5"
-            label = "暂无回复"
+            icon_color = "#8b93a5"
+            label = "暂无"
 
-        draw_rounded_rect(c, 2, 2, self.REPLAY_W - 2, self.REPLAY_H - 2, 13, fill=fill, outline=outline, width=1.6)
+        pad = max(2, int(round(rsize * 0.06)))
+        stroke_outer = max(1.8, rsize * 0.045)
+        c.create_oval(pad, pad, rsize - pad, rsize - pad, fill=fill, outline=outline, width=stroke_outer)
+
+        # Vector circular replay arrow matching the main ball's clean stroke style
+        cx = rsize * 0.5
+        cy = rsize * 0.39
+        rad = rsize * 0.175
+        line_w = max(1.8, rsize * 0.055)
+        # Draw a ~270-degree arc (from 55 deg counter-clockwise to 325 deg)
+        c.create_arc(
+            cx - rad, cy - rad, cx + rad, cy + rad,
+            start=50, extent=275, style="arc", outline=icon_color, width=line_w
+        )
+        # Arrowhead at the top-right end of the arc (angle ~ 50 deg, pointing clockwise-down-right)
+        ang = math.radians(50)
+        tip_x = cx + rad * math.cos(ang) + rsize * 0.03
+        tip_y = cy - rad * math.sin(ang) + rsize * 0.02
+        ah = rsize * 0.095
+        arrow_pts = [
+            tip_x, tip_y,
+            tip_x - ah * 1.05, tip_y - ah * 0.15,
+            tip_x - ah * 0.15, tip_y - ah * 1.05,
+        ]
+        c.create_polygon(arrow_pts, fill=icon_color, outline="")
+
+        # Crisp negative-pixel font centered inside the lower half of the circle
+        font_px = -max(9, int(round(rsize * 0.215)))
         c.create_text(
-            self.REPLAY_W / 2,
-            self.REPLAY_H / 2,
+            rsize * 0.5,
+            rsize * 0.74,
             text=label,
-            fill=fg,
-            font=("Microsoft YaHei UI", 8, "bold"),
+            fill=outline if has_reply or flashing else icon_color,
+            font=("Microsoft YaHei UI", font_px, "bold"),
         )
 
     def show_replay_popup(self):
         if not self.visible or not self.active_agent or self.dragging or self.menu_open:
             return
         self.cancel_replay_hide()
-        self.draw_replay_pill()
-        target_x, target_y = self.compute_replay_target()
+        target_x, target_y, rsize = self.compute_replay_target()
+        self.draw_replay_circle(rsize)
 
         if self.replay_visible:
-            self.replay_win.geometry(f"{self.REPLAY_W}x{self.REPLAY_H}+{target_x}+{target_y}")
+            self.replay_win.geometry(f"{rsize}x{rsize}+{target_x}+{target_y}")
             return
 
         self.replay_visible = True
-        start_y = target_y + 10
-        self.replay_win.geometry(f"{self.REPLAY_W}x{self.REPLAY_H}+{target_x}+{start_y}")
+        offset = max(6, int(round(8 * self.dpi_scale)))
+        self.replay_win.geometry(f"{rsize}x{rsize}+{target_x}+{target_y + offset}")
         self.replay_win.deiconify()
         self.replay_hwnd = apply_noactivate_style(self.replay_win)
 
-        # Gentle 3-step float-up animation
-        steps = [target_y + 6, target_y + 2, target_y]
+        steps = [target_y + int(offset * 0.55), target_y + int(offset * 0.2), target_y]
 
         def animate(i=0):
             if not self.replay_visible:
                 return
             if i < len(steps):
-                self.replay_win.geometry(f"{self.REPLAY_W}x{self.REPLAY_H}+{target_x}+{steps[i]}")
+                self.replay_win.geometry(f"{rsize}x{rsize}+{target_x}+{steps[i]}")
                 self.replay_anim_job = self.root.after(22, lambda: animate(i + 1))
 
         animate(0)
@@ -450,7 +485,7 @@ class FloatingBallApp:
                 pass
             self.replay_hide_job = None
 
-    def schedule_replay_hide(self, delay_ms=360):
+    def schedule_replay_hide(self, delay_ms=380):
         self.cancel_replay_hide()
 
         def maybe_hide():
@@ -478,16 +513,16 @@ class FloatingBallApp:
 
     def on_ball_leave(self, _event):
         self.hover_ball = False
-        self.schedule_replay_hide(380)
+        self.schedule_replay_hide(400)
 
     def on_replay_enter(self, _event):
         self.hover_replay = True
         self.cancel_replay_hide()
-        self.draw_replay_pill()
+        self.draw_replay_circle(self.replay_size)
 
     def on_replay_leave(self, _event):
         self.hover_replay = False
-        self.draw_replay_pill()
+        self.draw_replay_circle(self.replay_size)
         self.schedule_replay_hide(300)
 
     def on_replay_click(self, _event):
@@ -497,12 +532,12 @@ class FloatingBallApp:
             return
         aid = self.active_agent["id"]
         self.replay_flash_until = time.monotonic() + 1.2
-        self.draw_replay_pill()
+        self.draw_replay_circle(self.replay_size)
         self.send_async("/api/replay", {"agentId": aid, "async": True})
 
     def draw_ball(self, agent, playback, size):
-        if size != self.ball_size:
-            self.ball_size = size
+        if size != self.phys_ball_size:
+            self.phys_ball_size = size
             self.canvas.configure(width=size, height=size)
         c = self.canvas
         c.delete("all")
@@ -510,7 +545,8 @@ class FloatingBallApp:
         is_speaking_enabled = bool(agent.get("speaking"))
         is_active_audio = bool(playback.get("speaking") and playback.get("agentId") == agent.get("id"))
 
-        pad = 3
+        pad = max(2, int(round(size * 0.055)))
+        stroke_outer = max(2.0, size * 0.045)
         if is_active_audio:
             ring_color = "#5eead4" if (self.pulse_step % 2 == 0) else "#2dd4bf"
             fill_color = "#0f766e"
@@ -524,48 +560,50 @@ class FloatingBallApp:
             fill_color = "#232730"
             icon_color = "#8b93a5"
 
-        c.create_oval(pad, pad, size - pad, size - pad, fill=fill_color, outline=ring_color, width=2.2)
+        c.create_oval(pad, pad, size - pad, size - pad, fill=fill_color, outline=ring_color, width=stroke_outer)
 
+        # Speaker vector cleanly centered in upper-middle half
         cx = size * 0.44
-        cy = size * 0.43
-        scale = size / 46.0
+        cy = size * 0.40
+        scale = size / 54.0
         body = [
-            cx - 8 * scale, cy - 3.5 * scale,
-            cx - 3 * scale, cy - 3.5 * scale,
-            cx + 2.5 * scale, cy - 8.5 * scale,
-            cx + 2.5 * scale, cy + 8.5 * scale,
-            cx - 3 * scale, cy + 3.5 * scale,
-            cx - 8 * scale, cy + 3.5 * scale,
+            cx - 8.5 * scale, cy - 3.6 * scale,
+            cx - 3.2 * scale, cy - 3.6 * scale,
+            cx + 2.6 * scale, cy - 8.6 * scale,
+            cx + 2.6 * scale, cy + 8.6 * scale,
+            cx - 3.2 * scale, cy + 3.6 * scale,
+            cx - 8.5 * scale, cy + 3.6 * scale,
         ]
         c.create_polygon(body, fill=icon_color, outline="")
 
         if is_speaking_enabled:
-            w1 = 4.5 * scale
+            w1 = 4.6 * scale
             c.create_arc(
-                cx + 2 * scale, cy - w1, cx + 2 * scale + 2 * w1, cy + w1,
-                start=-52, extent=104, style="arc", outline=icon_color, width=max(1.5, 1.8 * scale)
+                cx + 2.2 * scale, cy - w1, cx + 2.2 * scale + 2 * w1, cy + w1,
+                start=-52, extent=104, style="arc", outline=icon_color, width=max(1.6, 1.9 * scale)
             )
             if is_active_audio or self.pulse_step % 4 != 0:
-                w2 = 8.0 * scale
+                w2 = 8.2 * scale
                 c.create_arc(
-                    cx + 2.5 * scale, cy - w2, cx + 2.5 * scale + 2 * w2, cy + w2,
-                    start=-52, extent=104, style="arc", outline=ring_color, width=max(1.3, 1.6 * scale)
+                    cx + 2.6 * scale, cy - w2, cx + 2.6 * scale + 2 * w2, cy + w2,
+                    start=-52, extent=104, style="arc", outline=ring_color, width=max(1.4, 1.7 * scale)
                 )
         else:
             c.create_line(
-                cx - 9 * scale, cy + 9 * scale,
-                cx + 11 * scale, cy - 9 * scale,
-                fill="#f07178", width=max(2.0, 2.2 * scale), capstyle="round"
+                cx - 9.2 * scale, cy + 8.8 * scale,
+                cx + 10.8 * scale, cy - 8.8 * scale,
+                fill="#f07178", width=max(2.0, 2.3 * scale), capstyle="round"
             )
 
+        # Negative pixel font size keeps the agent badge neatly inside the circle at any DPI
         tag = str(agent.get("shortLabel") or agent.get("id", "")[:3]).upper()[:4]
-        font_size = max(7, int(round(7.5 * scale)))
+        font_px = -max(9, int(round(size * 0.19)))
         c.create_text(
-            size / 2,
-            size * 0.77,
+            size * 0.5,
+            size * 0.75,
             text=tag,
             fill=ring_color,
-            font=("Segoe UI", font_size, "bold"),
+            font=("Segoe UI", font_px, "bold"),
         )
 
     def hide(self):
@@ -578,13 +616,14 @@ class FloatingBallApp:
     def show_at(self, x, y, size):
         self.ball_x = x
         self.ball_y = y
+        self.phys_ball_size = size
         geom = f"{size}x{size}+{x}+{y}"
         if geom != self.last_geom:
             self.root.geometry(geom)
             self.last_geom = geom
             if self.replay_visible:
-                rx, ry = self.compute_replay_target()
-                self.replay_win.geometry(f"{self.REPLAY_W}x{self.REPLAY_H}+{rx}+{ry}")
+                rx, ry, rsize = self.compute_replay_target()
+                self.replay_win.geometry(f"{rsize}x{rsize}+{rx}+{ry}")
         if not self.visible:
             self.root.deiconify()
             self.hwnd = apply_noactivate_style(self.root)
@@ -616,7 +655,6 @@ class FloatingBallApp:
                     if user32.IsWindowVisible(fg) and not user32.IsIconic(fg):
                         pname, pexe = self.proc_cache.lookup(pid)
                         title = get_window_title(fg) if pname == "applicationframehost.exe" else ""
-                        # Report whichever desktop agent window is currently focused (even if unchecked)
                         any_agent = match_agent_for_window(pid, pname, pexe, title, agents, require_attached=False)
                         self.report_foreground(any_agent["id"] if any_agent else "")
 
@@ -626,14 +664,16 @@ class FloatingBallApp:
                             if rect and (rect[2] - rect[0] > 180) and (rect[3] - rect[1] > 140):
                                 if self.active_agent and self.active_agent.get("id") != matched.get("id"):
                                     self.hide_replay_popup()
+                                self.dpi_scale = get_window_dpi_scale(fg)
                                 self.active_agent = matched
                                 self.active_rect = rect
-                                x, y, size = self.compute_position(rect, fb_cfg)
+                                x, y, size = self.compute_position(rect, fb_cfg, self.dpi_scale)
                                 self.show_at(x, y, size)
                                 self.pulse_step = (self.pulse_step + 1) % 8
                                 self.draw_ball(matched, playback, size)
                                 if self.replay_visible:
-                                    self.draw_replay_pill()
+                                    _, _, rsize = self.compute_replay_target()
+                                    self.draw_replay_circle(rsize)
                                 self.root.after(150, self.tick)
                                 return
                     else:
@@ -647,9 +687,9 @@ class FloatingBallApp:
                         self.active_agent = fresh
                         self.report_foreground(fresh["id"])
                         self.pulse_step = (self.pulse_step + 1) % 8
-                        self.draw_ball(fresh, playback, int(fb_cfg.get("size", 46)))
+                        self.draw_ball(fresh, playback, self.phys_ball_size)
                         if self.replay_visible:
-                            self.draw_replay_pill()
+                            self.draw_replay_circle(self.replay_size)
                     else:
                         self.hide()
             else:
@@ -660,7 +700,7 @@ class FloatingBallApp:
             self.active_agent = fresh
             self.report_foreground(fresh["id"])
             self.pulse_step = (self.pulse_step + 1) % 8
-            self.draw_ball(fresh, playback, int(fb_cfg.get("size", 46)))
+            self.draw_ball(fresh, playback, self.phys_ball_size)
 
         self.root.after(150, self.tick)
 
@@ -685,7 +725,7 @@ class FloatingBallApp:
             ny = self.win_start_y + dy
             self.ball_x = nx
             self.ball_y = ny
-            geom = f"{self.ball_size}x{self.ball_size}+{nx}+{ny}"
+            geom = f"{self.phys_ball_size}x{self.phys_ball_size}+{nx}+{ny}"
             self.root.geometry(geom)
             self.last_geom = geom
 
@@ -696,8 +736,9 @@ class FloatingBallApp:
 
         if was_drag and self.active_rect:
             _, _, right, bottom = self.active_rect
-            margin_r = max(4, min(600, right - self.root.winfo_x() - self.ball_size))
-            margin_b = max(4, min(600, bottom - self.root.winfo_y() - self.ball_size))
+            scale = max(1.0, self.dpi_scale)
+            margin_r = max(4, min(600, int(round((right - self.root.winfo_x() - self.phys_ball_size) / scale))))
+            margin_b = max(4, min(600, int(round((bottom - self.root.winfo_y() - self.phys_ball_size) / scale))))
             self.send_async("/api/ball/offset", {"marginRight": margin_r, "marginBottom": margin_b})
             return
 
@@ -706,7 +747,7 @@ class FloatingBallApp:
             next_speaking = not bool(self.active_agent.get("speaking"))
             self.active_agent["speaking"] = next_speaking
             snap = self.get_snapshot() or {}
-            self.draw_ball(self.active_agent, snap.get("playback") or {}, self.ball_size)
+            self.draw_ball(self.active_agent, snap.get("playback") or {}, self.phys_ball_size)
             self.send_async("/api/ball/toggle", {"agentId": aid, "speaking": next_speaking})
 
     def on_double_click(self, _event):
@@ -729,7 +770,7 @@ class FloatingBallApp:
         menu.add_command(label=f"当前窗口：{label}", state="disabled")
         menu.add_separator()
         menu.add_command(
-            label="↻ 再次朗读上一条回复",
+            label="再次朗读上一条回复",
             state="normal" if has_reply else "disabled",
             command=lambda: self.send_async("/api/replay", {"agentId": aid, "async": True}),
         )

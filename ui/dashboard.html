@@ -124,28 +124,48 @@
       border-radius: 8px; background: var(--surface-2); border: 1px solid var(--line); margin-bottom: 14px;
     }
     .routing-item { display: flex; align-items: center; gap: 8px; font-size: 13px; }
-    .profiles-layout { display: grid; grid-template-columns: 270px 1fr; gap: 16px; }
+    .profiles-layout { display: grid; grid-template-columns: 270px minmax(0, 1fr); gap: 16px; }
     @media (max-width: 820px) { .profiles-layout { grid-template-columns: 1fr; } }
-    .profile-list { display: flex; flex-direction: column; gap: 8px; }
+    .profile-list { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
     .profile-item {
+      width: 100%; max-width: 100%; min-width: 0; overflow: hidden;
       text-align: left; padding: 10px 12px; border-radius: 8px; background: var(--surface-2);
-      border: 1px solid var(--line); display: flex; flex-direction: column; gap: 4px; cursor: pointer;
+      border: 1px solid var(--line); display: flex; flex-direction: column; gap: 4px;
+      cursor: pointer; user-select: none; position: relative; transition: border-color .15s, opacity .15s, background .15s;
     }
+    .profile-item:hover { border-color: var(--accent); }
+    .profile-item:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
     .profile-item.selected { border-color: var(--accent); background: var(--accent-bg); }
-    .profile-item .p-title { font-weight: 600; font-size: 13px; display: flex; justify-content: space-between; gap: 6px; }
-    .profile-item .p-meta { font-size: 11px; color: var(--muted); font-family: Consolas, monospace; }
+    .profile-item.dragging { opacity: 0.45; }
+    .profile-item.drag-over-top { box-shadow: inset 0 2px 0 0 var(--accent); }
+    .profile-item.drag-over-bottom { box-shadow: inset 0 -2px 0 0 var(--accent); }
+    .profile-item .p-title { font-weight: 600; font-size: 13px; display: flex; align-items: center; gap: 6px; min-width: 0; width: 100%; }
+    .profile-item .p-handle {
+      flex-shrink: 0; color: var(--muted); font-size: 12px; line-height: 1; cursor: grab; opacity: .7; padding-right: 2px;
+    }
+    .profile-item .p-handle:active { cursor: grabbing; }
+    .profile-item .p-name {
+      flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+    .profile-item .agent-tag { flex-shrink: 0; }
+    .profile-item .p-meta {
+      font-size: 11px; color: var(--muted); font-family: Consolas, monospace;
+      min-width: 0; width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
 
     .editor {
       padding: 14px 16px; border-radius: 8px; background: var(--surface-2); border: 1px solid var(--line);
-      display: grid; gap: 12px;
+      display: grid; gap: 12px; min-width: 0;
     }
     .form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
     @media (max-width: 640px) { .form-grid { grid-template-columns: 1fr; } }
-    .field { display: flex; flex-direction: column; gap: 5px; }
+    .field { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
     .field.full { grid-column: 1 / -1; }
-    .field label { font-size: 12px; color: var(--muted); display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
-    .field label > span:first-child { white-space: nowrap; }
-    .field input, .field select { width: 100%; background: var(--surface); }
+    .field > label { font-size: 12px; color: var(--muted); display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .field > label > span:first-child { white-space: nowrap; }
+    .field label.switch { width: auto; justify-content: flex-start; flex-wrap: nowrap; color: var(--muted); }
+    .field input:not([type="checkbox"]), .field select { width: 100%; background: var(--surface); }
+    .field input[type="checkbox"] { width: 16px; height: 16px; flex-shrink: 0; }
     .field textarea { background: var(--surface); }
     .input-row { display: flex; gap: 6px; align-items: center; }
     .input-row input { flex: 1; min-width: 0; }
@@ -908,6 +928,33 @@
     $("chk-auto-fallback").checked = Boolean(cfg.autoFallback);
   }
 
+  let draggedProfileId = "";
+
+  function clearProfileDragIndicators() {
+    for (const el of $("profile-list").querySelectorAll(".profile-item")) {
+      el.classList.remove("dragging", "drag-over-top", "drag-over-bottom");
+    }
+  }
+
+  async function reorderProfiles(fromId, toId, insertAfter) {
+    if (!fromId || !toId || fromId === toId) return;
+    const list = [...state.config.profiles];
+    const fromIdx = list.findIndex((p) => p.id === fromId);
+    if (fromIdx < 0) return;
+    const [moved] = list.splice(fromIdx, 1);
+    let toIdx = list.findIndex((p) => p.id === toId);
+    if (toIdx < 0) return;
+    if (insertAfter) toIdx += 1;
+    list.splice(toIdx, 0, moved);
+    try {
+      state = await api("/api/config", { method: "PUT", body: { profiles: list } });
+      renderAll(false);
+      showToast("已更新 TTS 来源排序");
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  }
+
   function renderProfileList() {
     const cfg = state.config;
     const list = $("profile-list");
@@ -916,29 +963,81 @@
       selectedProfileId = cfg.activeProfileId || cfg.profiles[0]?.id || "";
     }
     for (const p of cfg.profiles) {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = `profile-item ${p.id === selectedProfileId ? "selected" : ""}`;
+      const card = document.createElement("div");
+      card.className = `profile-item ${p.id === selectedProfileId ? "selected" : ""}`;
+      card.setAttribute("role", "button");
+      card.tabIndex = 0;
+      card.draggable = true;
+      card.dataset.profileId = p.id;
+      card.title = `${p.name}（按住可拖动调整顺序）`;
+
       const titleRow = document.createElement("div");
       titleRow.className = "p-title";
+      const handle = document.createElement("span");
+      handle.className = "p-handle";
+      handle.textContent = "⋮⋮";
       const nameSpan = document.createElement("span");
+      nameSpan.className = "p-name";
       nameSpan.textContent = p.name;
       const tag = document.createElement("span");
       tag.className = "agent-tag";
       tag.textContent = p.id === cfg.activeProfileId ? "默认" : (p.id === cfg.fallbackProfileId ? "备用" : p.type);
-      titleRow.append(nameSpan, tag);
+      titleRow.append(handle, nameSpan, tag);
 
       const meta = document.createElement("div");
       meta.className = "p-meta";
       meta.textContent = `${p.type} · ${p.model || p.voice || "default"}`;
-      btn.append(titleRow, meta);
-      btn.addEventListener("click", () => {
+      card.append(titleRow, meta);
+
+      const selectCard = () => {
         selectedProfileId = p.id;
         editorDirty = false;
         renderProfileList();
         loadProfileIntoEditor(p);
+      };
+      card.addEventListener("click", selectCard);
+      card.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          selectCard();
+        }
       });
-      list.append(btn);
+
+      card.addEventListener("dragstart", (e) => {
+        draggedProfileId = p.id;
+        card.classList.add("dragging");
+        if (e.dataTransfer) {
+          e.dataTransfer.effectAllowed = "move";
+          e.dataTransfer.setData("text/plain", p.id);
+        }
+      });
+      card.addEventListener("dragend", () => {
+        draggedProfileId = "";
+        clearProfileDragIndicators();
+      });
+      card.addEventListener("dragover", (e) => {
+        if (!draggedProfileId || draggedProfileId === p.id) return;
+        e.preventDefault();
+        if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+        const rect = card.getBoundingClientRect();
+        const after = (e.clientY - rect.top) > rect.height / 2;
+        card.classList.toggle("drag-over-top", !after);
+        card.classList.toggle("drag-over-bottom", after);
+      });
+      card.addEventListener("dragleave", () => {
+        card.classList.remove("drag-over-top", "drag-over-bottom");
+      });
+      card.addEventListener("drop", async (e) => {
+        e.preventDefault();
+        const fromId = draggedProfileId || e.dataTransfer?.getData("text/plain") || "";
+        const rect = card.getBoundingClientRect();
+        const after = (e.clientY - rect.top) > rect.height / 2;
+        clearProfileDragIndicators();
+        draggedProfileId = "";
+        await reorderProfiles(fromId, p.id, after);
+      });
+
+      list.append(card);
     }
   }
 
