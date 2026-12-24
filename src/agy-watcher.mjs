@@ -143,9 +143,16 @@ export function createAntigravityWatcher({ store, engine, pollMs = 700 } = {}) {
     }
     if (!store.claimDedupe("antigravity", latest)) return;
 
+    let textToSpeak = latest;
+    const agyAgent = store.getAgent("antigravity");
+    if (cfg.multiAgentMode === "queue" && cfg.announceAgentPrefix && agyAgent?.label) {
+      const shortName = agyAgent.label.replace(/\s*Desktop$/i, "").trim();
+      textToSpeak = `${shortName}说：${latest}`;
+    }
+
     engine.speak({
       agentId: "antigravity",
-      text: latest,
+      text: textToSpeak,
       source: "antigravity-log",
     }).catch(() => {});
   }

@@ -8,7 +8,15 @@ import { createVoiceStore } from "../src/store.mjs";
 import { createVoiceHooks } from "../src/hooks.mjs";
 import { createAntigravityWatcher } from "../src/agy-watcher.mjs";
 import { createVoiceServer } from "../src/server.mjs";
-import { fetchModelsForProfile, fetchVoicesForProfile, resolveEndpointUrl, synthesizeToFile } from "../src/tts.mjs";
+import {
+  fetchModelsForProfile,
+  fetchVoicesForProfile,
+  formatPythonError,
+  resolveEndpointUrl,
+  sanitizeEdgePitch,
+  sanitizeEdgeRate,
+  synthesizeToFile,
+} from "../src/tts.mjs";
 
 const tempDirs = [];
 function makeTempDir() {
@@ -125,6 +133,14 @@ describe("store & per-agent gating & deduplication", () => {
     // Deduplication prevents double speech across gateway + log watcher
     expect(store.claimDedupe("antigravity", "同一句话")).toBe(true);
     expect(store.claimDedupe("antigravity", "同一句话")).toBe(false);
+
+    // Glancing at a non-agent window (e.g. Magpie/browser) keeps allowing the last focused agent
+    store.updateAgent("codex", { attached: true, speaking: true });
+    store.updateAgent("claude-desktop", { attached: true, speaking: true });
+    store.setForegroundAgent("codex");
+    store.setForegroundAgent("");
+    expect(store.evaluateAutoSpeak("codex").allow).toBe(true);
+    expect(store.evaluateAutoSpeak("claude-desktop").allow).toBe(false);
   });
 });
 
@@ -405,6 +421,14 @@ describe("server API & custom TTS synthesis", () => {
       .toBe("https://api.example.com/v1/responses");
     expect(resolveEndpointUrl("https://api.example.com", "anthropic_messages", true, "tts"))
       .toBe("https://api.example.com/v1/messages");
+
+    expect(sanitizeEdgeRate("")).toBe("+0%");
+    expect(sanitizeEdgeRate("15")).toBe("+15%");
+    expect(sanitizeEdgeRate("-20%")).toBe("-20%");
+    expect(sanitizeEdgePitch("")).toBe("+0Hz");
+    expect(sanitizeEdgePitch("5hz")).toBe("+5Hz");
+    expect(formatPythonError("Traceback (most recent call last):\n  File \"<string>\", line 6\nValueError: Invalid rate"))
+      .toContain("ValueError: Invalid rate");
   });
 
   test("supports chat/completions (MiMo & OpenAI), responses, anthropic messages, and model/voice fetching", async () => {

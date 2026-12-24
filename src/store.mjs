@@ -300,6 +300,7 @@ export function createVoiceStore({ dataDirectory, onChange } = {}) {
   const dedupeCache = new Map(); // key -> timestamp
   const lastReplies = new Map(); // agentId -> { text, at, source }
   let foregroundAgentId = "";
+  let lastFocusedAgentId = "";
   let foregroundUpdatedAt = 0;
   let lastHookDebug = null;
 
@@ -347,7 +348,9 @@ export function createVoiceStore({ dataDirectory, onChange } = {}) {
   }
 
   function setForegroundAgent(agentId) {
-    foregroundAgentId = typeof agentId === "string" ? agentId.trim() : "";
+    const clean = typeof agentId === "string" ? agentId.trim() : "";
+    foregroundAgentId = clean;
+    if (clean) lastFocusedAgentId = clean;
     foregroundUpdatedAt = Date.now();
   }
 
@@ -355,6 +358,7 @@ export function createVoiceStore({ dataDirectory, onChange } = {}) {
     const fresh = foregroundUpdatedAt > 0 && (Date.now() - foregroundUpdatedAt) <= 6000;
     return {
       agentId: fresh ? foregroundAgentId : "",
+      lastFocusedAgentId,
       fresh,
       updatedAt: foregroundUpdatedAt,
     };
@@ -372,13 +376,15 @@ export function createVoiceStore({ dataDirectory, onChange } = {}) {
 
     if (config.multiAgentMode === "only_foreground") {
       const fg = getForegroundState();
-      if (fg.fresh) {
-        if (fg.agentId !== agentId) {
-          return { allow: false, reason: "not_foreground", foregroundAgentId: fg.agentId };
+      // If user focused another agent window, silence background ones;
+      // if user glanced at a non-agent app (e.g. Magpie or browser), keep allowing
+      // the last focused agent so replies aren't unexpectedly muted.
+      const preferred = fg.fresh ? (fg.agentId || fg.lastFocusedAgentId) : fg.lastFocusedAgentId;
+      if (preferred) {
+        if (preferred !== agentId) {
+          return { allow: false, reason: "not_foreground", foregroundAgentId: preferred };
         }
       } else {
-        // Fallback when floating ball heartbeat isn't running (e.g. non-Windows or ball off):
-        // allow if only one attached agent is currently unmuted.
         const activeCount = config.agents.filter((a) => a.attached && a.speaking).length;
         if (activeCount > 1) {
           return { allow: false, reason: "foreground_unknown" };

@@ -551,18 +551,44 @@ function findFfplayExecutable() {
   return "ffplay";
 }
 
-async function synthesizeEdgeTts(profile, text, outPath, signal) {
+export function sanitizeEdgeRate(raw) {
+  const s = String(raw ?? "").trim();
+  if (/^[+-]\d+%$/.test(s)) return s;
+  const num = Number(s.replace(/%$/, ""));
+  if (Number.isFinite(num) && s !== "") {
+    const clamped = Math.max(-90, Math.min(200, Math.round(num)));
+    return `${clamped >= 0 ? "+" : ""}${clamped}%`;
+  }
+  return "+0%";
+}
+
+export function sanitizeEdgePitch(raw) {
+  const s = String(raw ?? "").trim();
+  if (/^[+-]\d+Hz$/i.test(s)) return s.replace(/hz$/i, "Hz");
+  const num = Number(s.replace(/hz$/i, ""));
+  if (Number.isFinite(num) && s !== "") {
+    const clamped = Math.max(-100, Math.min(100, Math.round(num)));
+    return `${clamped >= 0 ? "+" : ""}${clamped}Hz`;
+  }
+  return "+0Hz";
+}
+
+export function formatPythonError(stderr) {
+  const lines = String(stderr || "")
+    .replace(/\r\n/g, "\n")
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (!lines.length) return "未知错误";
+  // Prefer the tail lines where Python prints the actual exception class & reason
+  return lines.slice(-2).join(" | ").slice(0, 260);
+}
+
+async function runEdgeTtsOnce(payload, outPath, env, signal) {
   const python = findPythonExecutable();
-  const payload = JSON.stringify({
-    text,
-    voice: profile.voice || "zh-CN-XiaoxiaoNeural",
-    rate: profile.rate || "+0%",
-    pitch: profile.pitch || "+0Hz",
-    out: outPath,
-  });
   const pyCode = [
     "import asyncio, json, sys, edge_tts",
-    "cfg = json.loads(sys.stdin.read())",
+    "cfg = json.loads(sys.stdin.buffer.read().decode('utf-8'))",
     "async def main():",
     "    c = edge_tts.Communicate(cfg['text'], cfg['voice'], rate=cfg['rate'], pitch=cfg['pitch'])",
     "    await c.save(cfg['out'])",
@@ -572,6 +598,7 @@ async function synthesizeEdgeTts(profile, text, outPath, signal) {
   await new Promise((resolve, reject) => {
     const child = spawn(python, ["-c", pyCode], {
       windowsHide: true,
+      env,
       stdio: ["pipe", "pipe", "pipe"],
     });
     let stderr = "";
@@ -598,11 +625,44 @@ async function synthesizeEdgeTts(profile, text, outPath, signal) {
       clearTimeout(timer);
       if (signal) signal.removeEventListener("abort", onAbort);
       if (code === 0 && existsSync(outPath)) resolve();
-      else reject(new Error(`Edge-TTS 退出码 ${code}: ${stderr.trim().slice(0, 220)}`));
+      else reject(new Error(`Edge-TTS 退出码 ${code}: ${formatPythonError(stderr)}`));
     });
-    child.stdin.write(payload);
+    child.stdin.write(payload, "utf8");
     child.stdin.end();
   });
+}
+
+async function synthesizeEdgeTts(profile, text, outPath, signal) {
+  const payload = JSON.stringify({
+    text: String(text || "").trim(),
+    voice: String(profile.voice || "").trim() || "zh-CN-XiaoxiaoNeural",
+    rate: sanitizeEdgeRate(profile.rate),
+    pitch: sanitizeEdgePitch(profile.pitch),
+    out: outPath,
+  });
+
+  const baseEnv = { ...process.env, PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8" };
+  try {
+    await runEdgeTtsOnce(payload, outPath, baseEnv, signal);
+    return;
+  } catch (firstErr) {
+    if (signal?.aborted) throw firstErr;
+    // Retry once; if a proxy env var was active, try direct connection on the retry
+    const hasProxy = Boolean(baseEnv.HTTP_PROXY || baseEnv.HTTPS_PROXY || baseEnv.ALL_PROXY || baseEnv.http_proxy || baseEnv.https_proxy || baseEnv.all_proxy);
+    const retryEnv = { ...baseEnv };
+    if (hasProxy) {
+      for (const k of ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"]) {
+        delete retryEnv[k];
+      }
+    }
+    await new Promise((r) => setTimeout(r, 300));
+    if (signal?.aborted) throw firstErr;
+    try {
+      await runEdgeTtsOnce(payload, outPath, retryEnv, signal);
+    } catch (secondErr) {
+      throw new Error(`${firstErr.message}（重试后仍失败：${secondErr.message}）`);
+    }
+  }
 }
 
 // --- Model & Voice Discovery ---
@@ -1073,6 +1133,7 @@ export function createVoiceEngine({ store, onStateChange } = {}) {
           status: "error",
           profileId: usedProfile.id,
           profileName: usedProfile.name,
+          voice: usedProfile.voice || "默认",
           preview: task.text.slice(0, 80),
           error: err?.message || String(err),
         });
