@@ -1,0 +1,1129 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Magpie 语音播报</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #17191e;
+      --surface: #20232a;
+      --surface-2: #272b34;
+      --line: #343a46;
+      --fg: #eceef2;
+      --muted: #9aa3b2;
+      --accent: #8cd8ba;
+      --accent-bg: rgba(140, 216, 186, 0.14);
+      --blue: #7ab0ff;
+      --warn: #efbe72;
+      --warn-bg: rgba(239, 190, 114, 0.14);
+      --danger: #f07178;
+      --danger-bg: rgba(240, 113, 120, 0.14);
+      --radius: 10px;
+    }
+    :root[data-theme="light"] {
+      color-scheme: light;
+      --bg: #f6f7f9;
+      --surface: #ffffff;
+      --surface-2: #f1f3f6;
+      --line: #dce0e7;
+      --fg: #1d2530;
+      --muted: #5d6777;
+      --accent: #1d7a5b;
+      --accent-bg: rgba(29, 122, 91, 0.11);
+      --blue: #2563eb;
+      --warn: #9a5b00;
+      --warn-bg: rgba(154, 91, 0, 0.10);
+      --danger: #c43e47;
+      --danger-bg: rgba(196, 62, 71, 0.11);
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--fg);
+      font: 14px/1.55 "Segoe UI Variable", "Microsoft YaHei", system-ui, sans-serif;
+    }
+    main { max-width: 1120px; margin: 0 auto; padding: 22px 24px 40px; display: grid; gap: 18px; }
+    .topbar {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 14px;
+      padding: 16px 18px; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius);
+    }
+    .brand h1 { margin: 0; font-size: 19px; font-weight: 650; display: flex; align-items: center; gap: 8px; }
+    .brand p { margin: 4px 0 0; font-size: 12px; color: var(--muted); }
+    .top-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+    .badges { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+    .badge {
+      display: inline-flex; align-items: center; gap: 6px; padding: 2px 9px; border-radius: 999px;
+      font-size: 12px; background: var(--surface-2); border: 1px solid var(--line); color: var(--muted);
+    }
+    .badge.ok { color: var(--accent); background: var(--accent-bg); border-color: transparent; }
+    .badge.warn { color: var(--warn); background: var(--warn-bg); border-color: transparent; }
+    .badge.err { color: var(--danger); background: var(--danger-bg); border-color: transparent; }
+    .dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+
+    .card {
+      background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: 18px;
+    }
+    .card-head {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 14px;
+    }
+    .card-head h2 { margin: 0; font-size: 15px; font-weight: 650; }
+    .card-head .sub { margin: 2px 0 0; font-size: 12px; color: var(--muted); }
+
+    button, input, select, textarea {
+      font: inherit; color: var(--fg); background: var(--surface-2);
+      border: 1px solid var(--line); border-radius: 7px; padding: 7px 11px;
+    }
+    textarea { width: 100%; font-family: Consolas, monospace; font-size: 12px; resize: vertical; }
+    button { cursor: pointer; white-space: nowrap; transition: border-color .15s, background .15s; }
+    button:hover { border-color: var(--accent); }
+    button.primary { background: var(--accent-bg); border-color: var(--accent); color: var(--accent); font-weight: 600; }
+    button.danger { background: var(--danger-bg); border-color: var(--danger); color: var(--danger); }
+    button.sm { padding: 4px 10px; font-size: 12px; }
+    button:disabled { opacity: 0.55; cursor: wait; }
+    input:focus-visible, select:focus-visible, textarea:focus-visible, button:focus-visible {
+      outline: 2px solid var(--accent); outline-offset: 2px;
+    }
+
+    .switch { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; user-select: none; font-size: 13px; }
+    .switch input { width: 16px; height: 16px; accent-color: var(--accent); cursor: pointer; margin: 0; }
+
+    .toast {
+      position: fixed; right: 20px; bottom: 20px; z-index: 99; max-width: 420px;
+      padding: 10px 14px; border-radius: 8px; background: var(--surface); border: 1px solid var(--accent);
+      color: var(--fg); box-shadow: 0 8px 24px rgba(0, 0, 0, .35); font-size: 13px;
+    }
+    .toast.err { border-color: var(--danger); color: var(--danger); }
+    [hidden] { display: none !important; }
+
+    /* Agents Table */
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; min-width: 720px; }
+    th {
+      text-align: left; font-size: 12px; font-weight: 550; color: var(--muted);
+      padding: 8px 10px; border-bottom: 1px solid var(--line);
+    }
+    td { padding: 10px; border-bottom: 1px solid var(--line); vertical-align: middle; }
+    tr:last-child td { border-bottom: 0; }
+    .agent-name { font-weight: 600; display: flex; align-items: center; gap: 8px; }
+    .agent-tag {
+      font: 600 11px/1 Consolas, monospace; padding: 3px 6px; border-radius: 5px;
+      background: var(--surface-2); border: 1px solid var(--line); color: var(--muted);
+    }
+    .agent-id { display: block; font: 11px/1.4 Consolas, monospace; color: var(--muted); margin-top: 2px; }
+    .speak-btn { min-width: 96px; }
+    .speak-btn.on { background: var(--accent-bg); border-color: var(--accent); color: var(--accent); font-weight: 600; }
+    .speak-btn.off { color: var(--muted); }
+    .cell-input { width: 100%; min-width: 150px; padding: 6px 8px; font-size: 12px; }
+
+    /* Profiles Split Layout */
+    .routing-bar {
+      display: flex; flex-wrap: wrap; align-items: center; gap: 14px; padding: 12px 14px;
+      border-radius: 8px; background: var(--surface-2); border: 1px solid var(--line); margin-bottom: 14px;
+    }
+    .routing-item { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+    .profiles-layout { display: grid; grid-template-columns: 270px 1fr; gap: 16px; }
+    @media (max-width: 820px) { .profiles-layout { grid-template-columns: 1fr; } }
+    .profile-list { display: flex; flex-direction: column; gap: 8px; }
+    .profile-item {
+      text-align: left; padding: 10px 12px; border-radius: 8px; background: var(--surface-2);
+      border: 1px solid var(--line); display: flex; flex-direction: column; gap: 4px; cursor: pointer;
+    }
+    .profile-item.selected { border-color: var(--accent); background: var(--accent-bg); }
+    .profile-item .p-title { font-weight: 600; font-size: 13px; display: flex; justify-content: space-between; gap: 6px; }
+    .profile-item .p-meta { font-size: 11px; color: var(--muted); font-family: Consolas, monospace; }
+
+    .editor {
+      padding: 14px 16px; border-radius: 8px; background: var(--surface-2); border: 1px solid var(--line);
+      display: grid; gap: 12px;
+    }
+    .form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+    @media (max-width: 640px) { .form-grid { grid-template-columns: 1fr; } }
+    .field { display: flex; flex-direction: column; gap: 5px; }
+    .field.full { grid-column: 1 / -1; }
+    .field label { font-size: 12px; color: var(--muted); display: flex; justify-content: space-between; gap: 8px; }
+    .field input, .field select { width: 100%; background: var(--surface); }
+    .field textarea { background: var(--surface); }
+    .input-row { display: flex; gap: 6px; }
+    .input-row input { flex: 1; }
+    .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
+    .chip { font-size: 11px; padding: 3px 8px; border-radius: 999px; background: var(--surface); }
+    .editor-actions { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; padding-top: 6px; border-top: 1px solid var(--line); }
+
+    /* Filters + Ball Grid */
+    .two-col { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+    @media (max-width: 780px) { .two-col { grid-template-columns: 1fr; } }
+    .option-stack { display: flex; flex-direction: column; gap: 10px; }
+    .num-row { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-top: 4px; }
+    .num-row label { font-size: 12px; color: var(--muted); display: inline-flex; align-items: center; gap: 6px; }
+    .num-row input { width: 84px; padding: 5px 8px; }
+
+    /* History */
+    .history-list { display: flex; flex-direction: column; gap: 8px; max-height: 300px; overflow-y: auto; }
+    .hist-item {
+      padding: 9px 12px; border-radius: 8px; background: var(--surface-2); border: 1px solid var(--line);
+      display: grid; gap: 4px; font-size: 12px;
+    }
+    .hist-head { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; color: var(--muted); }
+    .hist-preview { color: var(--fg); }
+    .hist-err { color: var(--danger); font-family: Consolas, monospace; font-size: 11px; }
+    .hist-warn { color: var(--warn); font-size: 11px; }
+    .debug-bar {
+      margin-top: 10px; font: 11px/1.5 Consolas, monospace; color: var(--muted);
+      padding: 8px 10px; border-radius: 7px; background: var(--surface-2); border: 1px dashed var(--line);
+      word-break: break-all;
+    }
+    .hint { font-size: 12px; color: var(--muted); }
+  </style>
+</head>
+<body>
+<main>
+  <section class="topbar">
+    <div class="brand">
+      <h1>Magpie 语音播报</h1>
+      <p>按 Agent 独立开关、窗口右下角自动吸附悬浮球、支持自定义任意 TTS API 与免费 Edge-TTS 自动兜底</p>
+      <div class="badges">
+        <span class="badge" id="badge-playback"><span class="dot"></span>待命中</span>
+        <span class="badge" id="badge-ball"><span class="dot"></span>悬浮球未激活</span>
+        <span class="badge" id="badge-agy"><span class="dot"></span>Antigravity 日志监听：关闭</span>
+      </div>
+    </div>
+    <div class="top-actions">
+      <label class="switch">
+        <input type="checkbox" id="global-enabled">
+        <span>插件总开关</span>
+      </label>
+      <button type="button" class="primary" id="btn-test-global">试听测试</button>
+      <button type="button" class="danger" id="btn-stop">立刻闭嘴</button>
+    </div>
+  </section>
+
+  <!-- 1. Agents -->
+  <section class="card">
+    <div class="card-head">
+      <div>
+        <h2>1. 选择需要语音的桌面端 Agent</h2>
+        <p class="sub">勾选「启用（显示悬浮球）」后，切到对应软件窗口时右下角自动出现悬浮球；未勾选的窗口不会出现悬浮球，也不会朗读。</p>
+      </div>
+      <span class="hint">Codex / Claude / DSH / PI 走 Magpie 网关自动拦截；Antigravity 自动兼顾本地只读日志与网关去重</span>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>启用（显示悬浮球）</th>
+            <th>桌面端 Agent</th>
+            <th>当前朗读开关（与悬浮球同步）</th>
+            <th>指定 TTS 模型</th>
+            <th>专属音色 ID（可选，留空用默认）</th>
+          </tr>
+        </thead>
+        <tbody id="agents-tbody"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- 2. Custom TTS Profiles -->
+  <section class="card">
+    <div class="card-head">
+      <div>
+        <h2>2. 自定义 TTS 模型与免费 Edge-TTS 备用通道</h2>
+        <p class="sub">支持 Fish Audio 原生、任意 OpenAI 兼容接口（硅基流动 / MiMo / 中转站 / Kokoro 等）、自定义 HTTP 及内置免费 Edge-TTS。</p>
+      </div>
+      <button type="button" class="primary sm" id="btn-add-profile">+ 新增自定义 TTS</button>
+    </div>
+
+    <div class="routing-bar">
+      <div class="routing-item">
+        <label for="sel-active-profile">全局默认模型：</label>
+        <select id="sel-active-profile"></select>
+      </div>
+      <label class="switch">
+        <input type="checkbox" id="chk-auto-fallback">
+        <span>主通道失败 / 缺 Key / 限流时自动降级到备用通道</span>
+      </label>
+      <div class="routing-item">
+        <label for="sel-fallback-profile">备用通道：</label>
+        <select id="sel-fallback-profile"></select>
+      </div>
+    </div>
+
+    <div class="profiles-layout">
+      <div class="profile-list" id="profile-list"></div>
+
+      <div class="editor" id="profile-editor">
+        <div class="form-grid">
+          <div class="field">
+            <label for="ed-name">显示名称</label>
+            <input id="ed-name" type="text" placeholder="例如：Fish 免费女声 / 硅基流动 CosyVoice">
+          </div>
+          <div class="field">
+            <label for="ed-type">接口类型</label>
+            <select id="ed-type">
+              <option value="fish">Fish Audio 原生 (/v1/tts)</option>
+              <option value="openai_compat">OpenAI 兼容 (/audio/speech)</option>
+              <option value="custom_http">自定义 HTTP (JSON/Binary)</option>
+              <option value="edge">Edge-TTS（微软免费内置）</option>
+            </select>
+          </div>
+
+          <div class="field full" id="wrap-api-base">
+            <label for="ed-api-base">
+              <span>API 地址</span>
+              <span class="hint" id="hint-api-base"></span>
+            </label>
+            <input id="ed-api-base" type="text" placeholder="https://api.fish.audio/v1/tts">
+          </div>
+
+          <div class="field" id="wrap-api-key">
+            <label for="ed-api-key">API Key（仅保存在本机 Magpie 数据目录）</label>
+            <div class="input-row">
+              <input id="ed-api-key" type="password" autocomplete="off" placeholder="留空则尝试读取右侧环境变量">
+              <button type="button" class="sm" id="btn-toggle-key">显示</button>
+            </div>
+          </div>
+
+          <div class="field" id="wrap-api-key-env">
+            <label for="ed-api-key-env">或从环境变量读取（可选）</label>
+            <input id="ed-api-key-env" type="text" placeholder="如 FISH_API_KEY">
+          </div>
+
+          <div class="field" id="wrap-model">
+            <label for="ed-model">
+              <span>模型名称</span>
+              <span class="hint" id="hint-model"></span>
+            </label>
+            <input id="ed-model" type="text" placeholder="s3-pro-free">
+          </div>
+
+          <div class="field" id="wrap-voice">
+            <label for="ed-voice">
+              <span id="lbl-voice">音色 / Voice ID</span>
+              <span class="hint" id="hint-voice"></span>
+            </label>
+            <input id="ed-voice" type="text" placeholder="留空使用模型默认音色">
+            <div class="chips" id="edge-voice-chips" hidden>
+              <button type="button" class="chip" data-voice="zh-CN-XiaoxiaoNeural">晓晓(女)</button>
+              <button type="button" class="chip" data-voice="zh-CN-YunxiNeural">云希(男)</button>
+              <button type="button" class="chip" data-voice="zh-CN-XiaoyiNeural">晓伊(甜美)</button>
+              <button type="button" class="chip" data-voice="zh-CN-YunjianNeural">云健(沉稳)</button>
+              <button type="button" class="chip" data-voice="zh-CN-liaoning-XiaobeiNeural">小北(东北)</button>
+              <button type="button" class="chip" data-voice="en-US-JennyNeural">Jenny(EN)</button>
+            </div>
+          </div>
+
+          <div class="field" id="wrap-format">
+            <label for="ed-format">音频格式</label>
+            <select id="ed-format">
+              <option value="mp3">mp3（推荐）</option>
+              <option value="wav">wav</option>
+              <option value="opus">opus</option>
+            </select>
+          </div>
+
+          <div class="field" id="wrap-speed">
+            <label for="ed-speed">语速（0.5 ~ 2.0）</label>
+            <input id="ed-speed" type="number" step="0.1" min="0.5" max="2.0" value="1.0">
+          </div>
+
+          <div class="field" id="wrap-edge-rate" hidden>
+            <label for="ed-rate">Edge 语速（如 +0%, +15%, -10%）</label>
+            <input id="ed-rate" type="text" placeholder="+0%">
+          </div>
+
+          <div class="field" id="wrap-edge-pitch" hidden>
+            <label for="ed-pitch">Edge 音调（如 +0Hz, +5Hz）</label>
+            <input id="ed-pitch" type="text" placeholder="+0Hz">
+          </div>
+
+          <div class="field" id="wrap-custom-method" hidden>
+            <label for="ed-method">HTTP 方法</label>
+            <select id="ed-method">
+              <option value="POST">POST</option>
+              <option value="GET">GET</option>
+            </select>
+          </div>
+
+          <div class="field" id="wrap-custom-resp" hidden>
+            <label for="ed-resp-type">响应音频格式</label>
+            <select id="ed-resp-type">
+              <option value="binary">直接返回二进制音频</option>
+              <option value="json_base64">JSON 中的 Base64 字段</option>
+              <option value="json_url">JSON 中的音频下载链接</option>
+            </select>
+          </div>
+
+          <div class="field full" id="wrap-custom-field" hidden>
+            <label for="ed-resp-field">JSON 音频字段路径（如 data.audio 或 audio_url）</label>
+            <input id="ed-resp-field" type="text" placeholder="audio">
+          </div>
+
+          <div class="field full" id="wrap-headers">
+            <label for="ed-headers">自定义 Headers（JSON，自定义 HTTP 支持 ${api_key}）</label>
+            <textarea id="ed-headers" rows="2" placeholder="{}"></textarea>
+          </div>
+
+          <div class="field full" id="wrap-body">
+            <label for="ed-body" id="lbl-body">额外请求体参数（JSON）</label>
+            <textarea id="ed-body" rows="3" placeholder="{}"></textarea>
+          </div>
+        </div>
+
+        <div class="editor-actions">
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+            <button type="button" class="primary" id="btn-save-profile">保存此配置</button>
+            <button type="button" id="btn-test-profile">试听此配置</button>
+            <button type="button" class="danger sm" id="btn-delete-profile">删除</button>
+          </div>
+          <span class="hint" id="ed-id-label"></span>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 3. Floating Ball & Filters -->
+  <section class="two-col">
+    <div class="card">
+      <div class="card-head">
+        <div>
+          <h2>3. 窗口悬浮球设置</h2>
+          <p class="sub">完全由 Magpie 插件自动托管（无需开机自启），右键悬浮球可切模型/闭嘴，按住拖动可微调边距。</p>
+        </div>
+      </div>
+      <div class="option-stack">
+        <label class="switch">
+          <input type="checkbox" id="chk-ball-enabled">
+          <span>启用桌面窗口右下角悬浮球</span>
+        </label>
+        <div class="num-row">
+          <label>尺寸(px) <input type="number" id="num-ball-size" min="32" max="72"></label>
+          <label>距右侧(px) <input type="number" id="num-ball-mr" min="4" max="600"></label>
+          <label>距底部(px) <input type="number" id="num-ball-mb" min="4" max="600"></label>
+        </div>
+        <div style="margin-top:4px;">
+          <button type="button" class="sm primary" id="btn-save-behavior">保存行为与悬浮球设置</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <div>
+          <h2>4. 朗读清洗与触发策略</h2>
+          <p class="sub">避免模型朗读大段代码、文件路径或纯工具调用中间过程。</p>
+        </div>
+      </div>
+      <div class="option-stack">
+        <label class="switch"><input type="checkbox" id="chk-interrupt"><span>新回复到来时打断上一条语音</span></label>
+        <label class="switch"><input type="checkbox" id="chk-skip-tools"><span>跳过纯工具调用轮次（仅读面向人的文字）</span></label>
+        <label class="switch"><input type="checkbox" id="chk-strip-code"><span>自动忽略代码块与 Markdown 表格分隔符</span></label>
+        <label class="switch"><input type="checkbox" id="chk-strip-urls"><span>自动忽略 URL 链接与本地文件路径</span></label>
+        <div class="num-row">
+          <label>最大朗读字数 <input type="number" id="num-max-chars" min="20" max="2000"></label>
+          <input type="text" id="inp-test-text" style="flex:1;min-width:180px;" placeholder="自定义试听文本（可选）">
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 5. Recent playback history -->
+  <section class="card">
+    <div class="card-head">
+      <div>
+        <h2>5. 最近播报记录（仅内存保留 30 条，不占磁盘）</h2>
+        <p class="sub" id="cfg-file-hint"></p>
+      </div>
+    </div>
+    <div class="history-list" id="history-list">
+      <div class="hint">暂无播报记录。勾选上方任意桌面端后对话，或点右上角「试听测试」。</div>
+    </div>
+    <div class="debug-bar" id="debug-bar" hidden></div>
+  </section>
+</main>
+
+<div class="toast" id="toast" hidden></div>
+
+<script>
+(() => {
+  const token = "__SESSION_TOKEN__";
+  const params = new URLSearchParams(location.search);
+  document.documentElement.dataset.theme = params.get("theme") === "light" ? "light" : "dark";
+
+  let state = null;
+  let selectedProfileId = "";
+  let editorDirty = false;
+  let toastTimer = null;
+
+  const $ = (id) => document.getElementById(id);
+
+  function showToast(msg, isError = false) {
+    const el = $("toast");
+    el.textContent = msg;
+    el.className = isError ? "toast err" : "toast";
+    el.hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { el.hidden = true; }, 3400);
+  }
+
+  async function api(path, { method = "GET", body } = {}) {
+    const headers = { Authorization: `Bearer ${token}` };
+    if (body !== undefined) headers["Content-Type"] = "application/json";
+    const res = await fetch(path, {
+      method,
+      headers,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    if (res.status === 403 && res.headers.get("X-Magpie-Session-Expired") === "1") {
+      location.reload();
+      throw new Error("会话已刷新");
+    }
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    return data;
+  }
+
+  function formatTime(ts) {
+    return new Date(ts).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  }
+
+  function updateBadges() {
+    if (!state) return;
+    const pb = state.playback || {};
+    const bPb = $("badge-playback");
+    if (pb.speaking) {
+      bPb.className = "badge ok";
+      bPb.innerHTML = "";
+      const d = document.createElement("span"); d.className = "dot";
+      bPb.append(d, `正在朗读 (${pb.agentId || "test"})`);
+    } else {
+      bPb.className = "badge";
+      bPb.innerHTML = "";
+      const d = document.createElement("span"); d.className = "dot";
+      bPb.append(d, "待命中");
+    }
+
+    const ball = state.ball || {};
+    const bBall = $("badge-ball");
+    bBall.innerHTML = "";
+    const d2 = document.createElement("span"); d2.className = "dot";
+    if (ball.running) {
+      bBall.className = "badge ok";
+      bBall.append(d2, "悬浮球已托管运行");
+    } else if (ball.lastError) {
+      bBall.className = "badge err";
+      bBall.append(d2, `悬浮球异常: ${ball.lastError}`);
+    } else {
+      bBall.className = "badge";
+      bBall.append(d2, "悬浮球待机（勾选任意 Agent 自动启动）");
+    }
+
+    const agy = state.antigravityWatcher || {};
+    const bAgy = $("badge-agy");
+    bAgy.innerHTML = "";
+    const d3 = document.createElement("span"); d3.className = "dot";
+    bAgy.className = agy.running ? "badge ok" : "badge";
+    bAgy.append(d3, agy.running ? "Antigravity 只读日志监听：运行中" : "Antigravity 日志监听：未启用");
+  }
+
+  function renderAgents() {
+    const cfg = state.config;
+    const tbody = $("agents-tbody");
+    tbody.innerHTML = "";
+    for (const agent of cfg.agents) {
+      const tr = document.createElement("tr");
+
+      // Col 1: Attached checkbox
+      const tdAttach = document.createElement("td");
+      const lbl = document.createElement("label");
+      lbl.className = "switch";
+      const chk = document.createElement("input");
+      chk.type = "checkbox";
+      chk.checked = Boolean(agent.attached);
+      chk.addEventListener("change", async () => {
+        try {
+          state = await api(`/api/agents/${encodeURIComponent(agent.id)}`, {
+            method: "POST",
+            body: { attached: chk.checked },
+          });
+          renderAll(false);
+          showToast(chk.checked ? `已启用 ${agent.label}（切到该窗口将显示悬浮球）` : `已取消 ${agent.label}（隐藏悬浮球且不朗读）`);
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      });
+      lbl.append(chk, chk.checked ? "已启用" : "未勾选");
+      tdAttach.append(lbl);
+
+      // Col 2: Name
+      const tdName = document.createElement("td");
+      const nameWrap = document.createElement("div");
+      nameWrap.className = "agent-name";
+      const tag = document.createElement("span");
+      tag.className = "agent-tag";
+      tag.textContent = agent.shortLabel || agent.id.slice(0, 3).toUpperCase();
+      const title = document.createElement("span");
+      title.textContent = agent.label;
+      nameWrap.append(tag, title);
+      const idSpan = document.createElement("span");
+      idSpan.className = "agent-id";
+      idSpan.textContent = agent.id;
+      tdName.append(nameWrap, idSpan);
+
+      // Col 3: Speaking toggle button
+      const tdSpeak = document.createElement("td");
+      const btnSpeak = document.createElement("button");
+      btnSpeak.type = "button";
+      btnSpeak.className = `sm speak-btn ${agent.speaking ? "on" : "off"}`;
+      btnSpeak.disabled = !agent.attached;
+      btnSpeak.textContent = !agent.attached ? "未启用" : (agent.speaking ? "朗读：开启" : "朗读：静音");
+      btnSpeak.addEventListener("click", async () => {
+        try {
+          state = await api(`/api/agents/${encodeURIComponent(agent.id)}`, {
+            method: "POST",
+            body: { speaking: !agent.speaking },
+          });
+          renderAll(false);
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      });
+      tdSpeak.append(btnSpeak);
+
+      // Col 4: Per-agent profile override
+      const tdProf = document.createElement("td");
+      const sel = document.createElement("select");
+      sel.className = "cell-input";
+      const optDef = document.createElement("option");
+      optDef.value = "";
+      optDef.textContent = "跟随全局默认模型";
+      sel.append(optDef);
+      for (const p of cfg.profiles) {
+        const opt = document.createElement("option");
+        opt.value = p.id;
+        opt.textContent = p.name;
+        if (agent.profileId === p.id) opt.selected = true;
+        sel.append(opt);
+      }
+      sel.addEventListener("change", async () => {
+        try {
+          state = await api(`/api/agents/${encodeURIComponent(agent.id)}`, {
+            method: "POST",
+            body: { profileId: sel.value },
+          });
+          showToast(`已更新 ${agent.label} 的 TTS 模型`);
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      });
+      tdProf.append(sel);
+
+      // Col 5: Per-agent voice override
+      const tdVoice = document.createElement("td");
+      const inp = document.createElement("input");
+      inp.type = "text";
+      inp.className = "cell-input";
+      inp.placeholder = "留空使用模型音色";
+      inp.value = agent.voiceOverride || "";
+      inp.addEventListener("change", async () => {
+        try {
+          state = await api(`/api/agents/${encodeURIComponent(agent.id)}`, {
+            method: "POST",
+            body: { voiceOverride: inp.value.trim() },
+          });
+          showToast(`已保存 ${agent.label} 的专属音色`);
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      });
+      tdVoice.append(inp);
+
+      tr.append(tdAttach, tdName, tdSpeak, tdProf, tdVoice);
+      tbody.append(tr);
+    }
+  }
+
+  function renderProfileSelectors() {
+    const cfg = state.config;
+    const selActive = $("sel-active-profile");
+    const selFallback = $("sel-fallback-profile");
+    selActive.innerHTML = "";
+    selFallback.innerHTML = "";
+    for (const p of cfg.profiles) {
+      const o1 = document.createElement("option");
+      o1.value = p.id;
+      o1.textContent = p.name;
+      if (p.id === cfg.activeProfileId) o1.selected = true;
+      selActive.append(o1);
+
+      const o2 = document.createElement("option");
+      o2.value = p.id;
+      o2.textContent = p.name;
+      if (p.id === cfg.fallbackProfileId) o2.selected = true;
+      selFallback.append(o2);
+    }
+    $("chk-auto-fallback").checked = Boolean(cfg.autoFallback);
+  }
+
+  function renderProfileList() {
+    const cfg = state.config;
+    const list = $("profile-list");
+    list.innerHTML = "";
+    if (!selectedProfileId || !cfg.profiles.some((p) => p.id === selectedProfileId)) {
+      selectedProfileId = cfg.activeProfileId || cfg.profiles[0]?.id || "";
+    }
+    for (const p of cfg.profiles) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `profile-item ${p.id === selectedProfileId ? "selected" : ""}`;
+      const titleRow = document.createElement("div");
+      titleRow.className = "p-title";
+      const nameSpan = document.createElement("span");
+      nameSpan.textContent = p.name;
+      const tag = document.createElement("span");
+      tag.className = "agent-tag";
+      tag.textContent = p.id === cfg.activeProfileId ? "默认" : (p.id === cfg.fallbackProfileId ? "备用" : p.type);
+      titleRow.append(nameSpan, tag);
+
+      const meta = document.createElement("div");
+      meta.className = "p-meta";
+      meta.textContent = `${p.type} · ${p.model || p.voice || "default"}`;
+      btn.append(titleRow, meta);
+      btn.addEventListener("click", () => {
+        selectedProfileId = p.id;
+        editorDirty = false;
+        renderProfileList();
+        loadProfileIntoEditor(p);
+      });
+      list.append(btn);
+    }
+  }
+
+  function updateEditorFieldVisibility(type) {
+    const isEdge = type === "edge";
+    const isCustom = type === "custom_http";
+    const isFish = type === "fish";
+
+    $("wrap-api-base").hidden = isEdge;
+    $("wrap-api-key").hidden = isEdge;
+    $("wrap-api-key-env").hidden = isEdge;
+    $("wrap-model").hidden = isEdge;
+    $("wrap-format").hidden = isEdge;
+    $("wrap-speed").hidden = isEdge;
+    $("wrap-edge-rate").hidden = !isEdge;
+    $("wrap-edge-pitch").hidden = !isEdge;
+    $("edge-voice-chips").hidden = !isEdge;
+    $("wrap-custom-method").hidden = !isCustom;
+    $("wrap-custom-resp").hidden = !isCustom;
+    $("wrap-custom-field").hidden = !isCustom || $("ed-resp-type").value === "binary";
+    $("wrap-headers").hidden = isEdge;
+    $("wrap-body").hidden = isEdge;
+
+    if (isFish) {
+      $("hint-api-base").textContent = "默认 https://api.fish.audio/v1/tts";
+      $("hint-model").textContent = "免费锁死填 s3-pro-free（$0 不扣余额）";
+      $("lbl-voice").textContent = "音色 ID（reference_id）";
+      $("hint-voice").textContent = "Fish 音色页 URL 末尾 32 位 ID";
+      $("lbl-body").textContent = "额外请求体参数（JSON，可选）";
+    } else if (type === "openai_compat") {
+      $("hint-api-base").textContent = "填 /v1 或 /v1/audio/speech 均可";
+      $("hint-model").textContent = "如 FunAudioLLM/CosyVoice2-0.5B 或 fish-audio/s3-pro-free";
+      $("lbl-voice").textContent = "音色（voice）";
+      $("hint-voice").textContent = "按对应服务商填写";
+      $("lbl-body").textContent = "额外请求体参数（JSON，可选）";
+    } else if (isCustom) {
+      $("hint-api-base").textContent = "支持 ${text} ${model} ${voice} ${api_key}";
+      $("hint-model").textContent = "将替换模板中的 ${model}";
+      $("lbl-voice").textContent = "音色（${voice}）";
+      $("hint-voice").textContent = "";
+      $("lbl-body").textContent = "请求体模板 JSON（支持 ${text} / ${model} / ${voice} / ${api_key}）";
+    } else {
+      $("lbl-voice").textContent = "微软神经网络音色";
+      $("hint-voice").textContent = "完全免费，无需 API Key";
+    }
+  }
+
+  function loadProfileIntoEditor(p) {
+    if (!p) return;
+    $("ed-id-label").textContent = `ID: ${p.id}`;
+    $("ed-name").value = p.name || "";
+    $("ed-type").value = p.type || "openai_compat";
+    $("ed-api-base").value = p.apiBase || "";
+    $("ed-api-key").value = p.apiKey || "";
+    $("ed-api-key").type = "password";
+    $("btn-toggle-key").textContent = "显示";
+    $("ed-api-key-env").value = p.apiKeyEnv || "";
+    $("ed-model").value = p.model || "";
+    $("ed-voice").value = p.voice || "";
+    $("ed-format").value = p.format || "mp3";
+    $("ed-speed").value = p.speed ?? 1.0;
+    $("ed-rate").value = p.rate || "+0%";
+    $("ed-pitch").value = p.pitch || "+0Hz";
+    $("ed-method").value = p.method || "POST";
+    $("ed-resp-type").value = p.responseType || "binary";
+    $("ed-resp-field").value = p.responseField || "audio";
+    const hdrObj = p.type === "custom_http" ? (p.headers || {}) : (p.extraHeaders || {});
+    const bodyObj = p.type === "custom_http" ? (p.bodyTemplate || { text: "${text}", model: "${model}", voice: "${voice}" }) : (p.extraBody || {});
+    $("ed-headers").value = JSON.stringify(hdrObj, null, 2);
+    $("ed-body").value = JSON.stringify(bodyObj, null, 2);
+    $("btn-delete-profile").disabled = state.config.profiles.length <= 1;
+    updateEditorFieldVisibility(p.type || "openai_compat");
+  }
+
+  function readEditorProfile() {
+    const type = $("ed-type").value;
+    let headersObj = {};
+    let bodyObj = {};
+    if (type !== "edge") {
+      try { headersObj = JSON.parse($("ed-headers").value.trim() || "{}"); }
+      catch { throw new Error("自定义 Headers 不是合法 JSON"); }
+      try { bodyObj = JSON.parse($("ed-body").value.trim() || "{}"); }
+      catch { throw new Error("请求体参数不是合法 JSON"); }
+    }
+    const base = {
+      id: selectedProfileId,
+      name: $("ed-name").value.trim() || selectedProfileId,
+      type,
+      voice: $("ed-voice").value.trim(),
+      format: $("ed-format").value,
+    };
+    if (type === "edge") {
+      return {
+        ...base,
+        voice: base.voice || "zh-CN-XiaoxiaoNeural",
+        rate: $("ed-rate").value.trim() || "+0%",
+        pitch: $("ed-pitch").value.trim() || "+0Hz",
+      };
+    }
+    if (type === "custom_http") {
+      return {
+        ...base,
+        method: $("ed-method").value,
+        apiBase: $("ed-api-base").value.trim(),
+        apiKey: $("ed-api-key").value.trim(),
+        apiKeyEnv: $("ed-api-key-env").value.trim(),
+        model: $("ed-model").value.trim(),
+        speed: Number($("ed-speed").value) || 1.0,
+        headers: headersObj,
+        bodyTemplate: bodyObj,
+        responseType: $("ed-resp-type").value,
+        responseField: $("ed-resp-field").value.trim() || "audio",
+      };
+    }
+    return {
+      ...base,
+      apiBase: $("ed-api-base").value.trim(),
+      apiKey: $("ed-api-key").value.trim(),
+      apiKeyEnv: $("ed-api-key-env").value.trim(),
+      model: $("ed-model").value.trim(),
+      speed: Number($("ed-speed").value) || 1.0,
+      extraHeaders: headersObj,
+      extraBody: bodyObj,
+    };
+  }
+
+  function renderBehavior() {
+    const cfg = state.config;
+    $("global-enabled").checked = Boolean(cfg.enabled);
+    $("chk-ball-enabled").checked = Boolean(cfg.floatingBall?.enabled);
+    $("num-ball-size").value = cfg.floatingBall?.size ?? 46;
+    $("num-ball-mr").value = cfg.floatingBall?.marginRight ?? 24;
+    $("num-ball-mb").value = cfg.floatingBall?.marginBottom ?? 78;
+    $("chk-interrupt").checked = Boolean(cfg.interruptPrevious);
+    $("chk-skip-tools").checked = Boolean(cfg.skipToolOnlyTurns);
+    $("chk-strip-code").checked = Boolean(cfg.stripCodeBlocks);
+    $("chk-strip-urls").checked = Boolean(cfg.stripUrls);
+    $("num-max-chars").value = cfg.maxChars ?? 240;
+    $("cfg-file-hint").textContent = state.configFile ? `配置文件：${state.configFile}` : "";
+  }
+
+  function renderHistory() {
+    const box = $("history-list");
+    const items = state.history || [];
+    box.innerHTML = "";
+    if (!items.length) {
+      const empty = document.createElement("div");
+      empty.className = "hint";
+      empty.textContent = "暂无播报记录。勾选上方任意桌面端后对话，或点右上角「试听测试」。";
+      box.append(empty);
+    } else {
+      for (const h of items) {
+        const div = document.createElement("div");
+        div.className = "hist-item";
+        const head = document.createElement("div");
+        head.className = "hist-head";
+        const left = document.createElement("span");
+        const statusText = h.status === "ok" ? "成功" : h.status === "fallback" ? "已自动降级" : "失败";
+        left.textContent = `[${statusText}] ${h.agentId} · ${h.profileName || h.profileId || ""} (${h.voice || "默认"}) · ${h.source || ""}`;
+        const right = document.createElement("span");
+        right.textContent = formatTime(h.at);
+        head.append(left, right);
+        div.append(head);
+
+        if (h.preview) {
+          const prev = document.createElement("div");
+          prev.className = "hist-preview";
+          prev.textContent = h.preview;
+          div.append(prev);
+        }
+        if (h.fallbackReason) {
+          const warn = document.createElement("div");
+          warn.className = "hist-warn";
+          warn.textContent = `主通道失败原因：${h.fallbackReason}`;
+          div.append(warn);
+        }
+        if (h.error) {
+          const err = document.createElement("div");
+          err.className = "hist-err";
+          err.textContent = h.error;
+          div.append(err);
+        }
+        box.append(div);
+      }
+    }
+
+    const dbg = $("debug-bar");
+    if (state.lastHookDebug) {
+      const d = state.lastHookDebug;
+      dbg.hidden = false;
+      dbg.textContent = `最近网关 Hook：${formatTime(d.at)} · rawAgent=${d.rawAgent || "-"} -> ${d.agentId || "-"} · protocol=${d.protocol || "-"} · model=${d.model || "-"} · textLen=${d.textLength} · toolCalls=${d.hasToolCalls}`;
+    } else {
+      dbg.hidden = true;
+    }
+  }
+
+  function renderAll(reloadEditor = true) {
+    if (!state) return;
+    updateBadges();
+    renderAgents();
+    renderProfileSelectors();
+    renderProfileList();
+    if (reloadEditor && !editorDirty) {
+      const current = state.config.profiles.find((p) => p.id === selectedProfileId) || state.config.profiles[0];
+      loadProfileIntoEditor(current);
+      renderBehavior();
+    }
+    renderHistory();
+  }
+
+  // Event bindings
+  $("global-enabled").addEventListener("change", async (e) => {
+    try {
+      state = await api("/api/config", { method: "PUT", body: { enabled: e.target.checked } });
+      renderAll(false);
+      showToast(e.target.checked ? "语音播报总开关已开启" : "语音播报已全局暂停");
+    } catch (err) { showToast(err.message, true); }
+  });
+
+  $("sel-active-profile").addEventListener("change", async (e) => {
+    try {
+      state = await api("/api/config", { method: "PUT", body: { activeProfileId: e.target.value } });
+      renderAll(false);
+      showToast("已切换全局默认 TTS 模型");
+    } catch (err) { showToast(err.message, true); }
+  });
+
+  $("sel-fallback-profile").addEventListener("change", async (e) => {
+    try {
+      state = await api("/api/config", { method: "PUT", body: { fallbackProfileId: e.target.value } });
+      renderAll(false);
+      showToast("已更新备用 TTS 通道");
+    } catch (err) { showToast(err.message, true); }
+  });
+
+  $("chk-auto-fallback").addEventListener("change", async (e) => {
+    try {
+      state = await api("/api/config", { method: "PUT", body: { autoFallback: e.target.checked } });
+      renderAll(false);
+    } catch (err) { showToast(err.message, true); }
+  });
+
+  $("ed-type").addEventListener("change", (e) => {
+    editorDirty = true;
+    const t = e.target.value;
+    updateEditorFieldVisibility(t);
+    if (t === "fish" && !$("ed-api-base").value.trim()) {
+      $("ed-api-base").value = "https://api.fish.audio/v1/tts";
+      if (!$("ed-model").value.trim()) $("ed-model").value = "s3-pro-free";
+    } else if (t === "edge" && !$("ed-voice").value.trim()) {
+      $("ed-voice").value = "zh-CN-XiaoxiaoNeural";
+    }
+  });
+
+  $("ed-resp-type").addEventListener("change", () => {
+    editorDirty = true;
+    updateEditorFieldVisibility($("ed-type").value);
+  });
+
+  $("btn-toggle-key").addEventListener("click", () => {
+    const inp = $("ed-api-key");
+    const show = inp.type === "password";
+    inp.type = show ? "text" : "password";
+    $("btn-toggle-key").textContent = show ? "隐藏" : "显示";
+  });
+
+  $("edge-voice-chips").addEventListener("click", (e) => {
+    const btn = e.target.closest("button[data-voice]");
+    if (!btn) return;
+    $("ed-voice").value = btn.dataset.voice;
+    editorDirty = true;
+  });
+
+  for (const el of $("profile-editor").querySelectorAll("input, select, textarea")) {
+    el.addEventListener("input", () => { editorDirty = true; });
+  }
+
+  $("btn-add-profile").addEventListener("click", async () => {
+    const id = `custom-${Date.now().toString(36).slice(-5)}`;
+    const nextProfiles = [
+      ...state.config.profiles,
+      {
+        id,
+        name: "新建自定义 TTS",
+        type: "openai_compat",
+        apiBase: "",
+        apiKey: "",
+        apiKeyEnv: "",
+        model: "",
+        voice: "",
+        format: "mp3",
+        speed: 1.0,
+        extraHeaders: {},
+        extraBody: {},
+      },
+    ];
+    try {
+      state = await api("/api/config", { method: "PUT", body: { profiles: nextProfiles } });
+      selectedProfileId = id;
+      editorDirty = false;
+      renderAll(true);
+      showToast("已新建 TTS 配置，请在右侧填写 API 地址与参数后保存");
+    } catch (err) { showToast(err.message, true); }
+  });
+
+  $("btn-save-profile").addEventListener("click", async () => {
+    try {
+      const updated = readEditorProfile();
+      const nextProfiles = state.config.profiles.map((p) => (p.id === updated.id ? updated : p));
+      state = await api("/api/config", { method: "PUT", body: { profiles: nextProfiles } });
+      editorDirty = false;
+      renderAll(true);
+      showToast(`已保存配置：${updated.name}`);
+    } catch (err) { showToast(err.message, true); }
+  });
+
+  $("btn-delete-profile").addEventListener("click", async () => {
+    if (state.config.profiles.length <= 1) return;
+    const nextProfiles = state.config.profiles.filter((p) => p.id !== selectedProfileId);
+    try {
+      state = await api("/api/config", { method: "PUT", body: { profiles: nextProfiles } });
+      selectedProfileId = state.config.profiles[0]?.id || "";
+      editorDirty = false;
+      renderAll(true);
+      showToast("已删除该 TTS 配置");
+    } catch (err) { showToast(err.message, true); }
+  });
+
+  async function saveBehavior(silent = false) {
+    try {
+      state = await api("/api/config", {
+        method: "PUT",
+        body: {
+          interruptPrevious: $("chk-interrupt").checked,
+          skipToolOnlyTurns: $("chk-skip-tools").checked,
+          stripCodeBlocks: $("chk-strip-code").checked,
+          stripUrls: $("chk-strip-urls").checked,
+          maxChars: Number($("num-max-chars").value) || 240,
+          floatingBall: {
+            enabled: $("chk-ball-enabled").checked,
+            size: Number($("num-ball-size").value) || 46,
+            marginRight: Number($("num-ball-mr").value) || 24,
+            marginBottom: Number($("num-ball-mb").value) || 78,
+          },
+        },
+      });
+      renderAll(false);
+      if (!silent) showToast("悬浮球与朗读设置已保存");
+    } catch (err) { showToast(err.message, true); }
+  }
+
+  $("btn-save-behavior").addEventListener("click", () => saveBehavior(false));
+  for (const id of ["chk-ball-enabled", "chk-interrupt", "chk-skip-tools", "chk-strip-code", "chk-strip-urls"]) {
+    $(id).addEventListener("change", () => saveBehavior(false));
+  }
+  for (const id of ["num-ball-size", "num-ball-mr", "num-ball-mb", "num-max-chars"]) {
+    $(id).addEventListener("change", () => saveBehavior(false));
+  }
+
+  async function runTest(profileId = "") {
+    const text = $("inp-test-text").value.trim() || "你好，我是 Magpie 语音播报测试，当前音色与配置运行正常。";
+    const btn = profileId ? $("btn-test-profile") : $("btn-test-global");
+    btn.disabled = true;
+    try {
+      if (profileId && editorDirty) {
+        const updated = readEditorProfile();
+        const nextProfiles = state.config.profiles.map((p) => (p.id === updated.id ? updated : p));
+        state = await api("/api/config", { method: "PUT", body: { profiles: nextProfiles } });
+        editorDirty = false;
+      }
+      const res = await api("/api/test", { method: "POST", body: { text, profileId } });
+      if (res.state) state = res.state;
+      renderAll(false);
+      if (res.ok) {
+        showToast(res.fallbackReason ? `主通道失败，已自动降级为免费备用播报（${res.fallbackReason}）` : "试听播报成功！");
+      } else {
+        showToast(`试听失败：${res.error || "未知错误"}`, true);
+      }
+    } catch (err) {
+      showToast(`试听失败：${err.message}`, true);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  $("btn-test-global").addEventListener("click", () => runTest(""));
+  $("btn-test-profile").addEventListener("click", () => runTest(selectedProfileId));
+
+  $("btn-stop").addEventListener("click", async () => {
+    try {
+      await api("/api/stop", { method: "POST", body: {} });
+      state = await api("/api/state");
+      renderAll(false);
+      showToast("已停止当前语音播报");
+    } catch (err) { showToast(err.message, true); }
+  });
+
+  async function init() {
+    try {
+      state = await api("/api/state");
+      renderAll(true);
+    } catch (err) {
+      showToast(`加载状态失败：${err.message}`, true);
+    }
+  }
+
+  // Soft background poll to sync floating ball toggles, playback state, and logs without clobbering form edits
+  setInterval(async () => {
+    try {
+      const fresh = await api("/api/state");
+      const prevAgents = JSON.stringify(state?.config?.agents || []);
+      const nextAgents = JSON.stringify(fresh?.config?.agents || []);
+      state = fresh;
+      updateBadges();
+      renderHistory();
+      if (prevAgents !== nextAgents && document.activeElement?.tagName !== "INPUT" && document.activeElement?.tagName !== "SELECT") {
+        renderAgents();
+      }
+      if (!editorDirty && document.activeElement?.tagName !== "INPUT") {
+        $("num-ball-mr").value = fresh.config.floatingBall?.marginRight ?? 24;
+        $("num-ball-mb").value = fresh.config.floatingBall?.marginBottom ?? 78;
+      }
+    } catch {}
+  }, 2000);
+
+  init();
+})();
+</script>
+</body>
+</html>

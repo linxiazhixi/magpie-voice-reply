@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>语音播报</title>
+<style>
+body { margin:0; padding:24px; color:var(--magpie-fg,#d8dae2); background:transparent; font:14px/1.7 "Segoe UI Variable","Microsoft YaHei",sans-serif; }
+p { margin:0; }
+button { margin-top:12px; padding:7px 14px; border-radius:7px; border:1px solid #3c4352; background:#232833; color:inherit; cursor:pointer; }
+</style>
+<p id="status">正在连接 Magpie 语音播报面板…</p>
+<button id="retry" hidden onclick="location.reload()">重新连接</button>
+<script src="_magpie/bridge.js"></script>
+<script src="panel.js"></script>
+</html>

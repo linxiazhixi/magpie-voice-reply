@@ -1,0 +1,45 @@
+# magpie-voice-reply
+
+为 [Magpie](https://github.com/yetone/magpie) 打造的原生语音播报插件：按桌面端 Agent 独立勾选启用，自动在已勾选软件窗口右下角贴合悬浮开关球，支持自由配置多厂商 TTS 模型（Fish Audio / OpenAI 兼容接口 / 自定义 HTTP）与内置免费 Edge-TTS 自动降级兜底。
+
+## 功能亮点
+
+- **原生 Magpie 页面**：直接在 Magpie 侧边栏「语音播报」或设置页管理所有配置、音色与开关。
+- **按 Agent 独立控制**：支持 `Codex Desktop`、`Claude Desktop`、`DeepSeek Harness`、`Antigravity Desktop`、`PI-Desktop` 五个桌面端独立开关与专属音色。
+- **插件托管式窗口悬浮球（Windows，无需开机自启）**：
+  - 在插件中勾选的 Agent 窗口位于前台时，悬浮球自动贴合在该窗口右下角内侧（DPI 缩放感知、点击不抢输入框焦点、可拖拽记住边距）；
+  - 未勾选的 Agent 窗口或其他应用不会显示悬浮球，也不会朗读；
+  - 左键切换该窗口朗读/静音，双击立刻闭嘴，右键快速切换 TTS 模型或取消勾选；
+  - 插件关闭或 Magpie 退出时悬浮球自动退出，无残留后台进程。
+- **万能自定义 TTS + 免费兜底**：
+  - **Fish Audio 原生**（默认锁 `s3-pro-free` \$0 免费模型，支持自定义 `reference_id` 音色）；
+  - **OpenAI 兼容接口**（`/audio/speech`，兼容硅基流动、MiMo TTS、Fish `/compat/v1`、OpenRouter、本地 Kokoro 等任意站）；
+  - **自定义 HTTP 接口**（支持自定义 Header、JSON Body 模板及二进制/Base64/URL 音频返回）；
+  - **内置免费 Edge-TTS**（无需 API Key，支持主通道缺 Key / 429 / 超时时自动无缝降级）。
+- **Antigravity 双模无缝兼容**：
+  - 未接入 Magpie 网关（官方直连）时，仅在勾选 `Antigravity Desktop` 后增量只读监听其原生 `transcript.jsonl`（不写入日志、不膨胀磁盘）；
+  - 后续切由 Magpie 网关管理时自动通过短窗口去重无缝衔接，绝不重复朗读。
+
+## 通过 GitHub 安装
+
+在 Magpie 插件页面填入 `github:linxiazhixi/magpie-voice-reply`，或终端运行：
+
+```powershell
+magpie plugin add github:linxiazhixi/magpie-voice-reply
+```
+
+后续更新：
+
+```powershell
+magpie plugin update
+```
+
+## 运行要求（Windows）
+
+- Magpie（内置 Bun 运行时）
+- Python 3（用于悬浮球与 `edge-tts` 免费通道，依赖 `psutil` 与 `edge-tts>=7.3`）
+- `ffplay`（FFmpeg，未安装时自动退回 PowerShell `MediaPlayer`）
+
+## 数据持久化
+
+所有自定义配置保存在 Magpie 数据目录下：`<magpie-data-dir>/voice-reply/config.json`。更新或重装插件不会丢失你的 Key、音色与开关配置。

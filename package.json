@@ -1,0 +1,71 @@
+{
+  "name": "magpie-voice-reply",
+  "version": "0.1.0",
+  "description": "Magpie plugin for selective per-agent voice replies with floating window toggle ball, custom TTS APIs (Fish Audio / OpenAI-compatible / custom HTTP), and built-in free Edge-TTS fallback.",
+  "license": "MIT",
+  "type": "module",
+  "main": "./src/plugin-host.mjs",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/linxiazhixi/magpie-voice-reply.git"
+  },
+  "homepage": "https://github.com/linxiazhixi/magpie-voice-reply#readme",
+  "keywords": [
+    "magpie",
+    "magpie-plugin",
+    "tts",
+    "voice",
+    "fish-audio",
+    "edge-tts",
+    "codex",
+    "claude-desktop",
+    "antigravity",
+    "dsh",
+    "pi-desktop"
+  ],
+  "files": [
+    "src/",
+    "ui/",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "bun test test/"
+  },
+  "magpie": {
+    "name": "magpie-voice-reply",
+    "summary": {
+      "en": "Per-agent voice replies with floating window toggle ball, custom TTS APIs, and free Edge-TTS fallback.",
+      "zh": "按 Agent 独立开关的语音回复插件：自带窗口右下角悬浮球、自定义多厂商 TTS 模型（含 Fish Audio / OpenAI 兼容 / 自定义 HTTP）与免费 Edge-TTS 自动兜底。"
+    },
+    "hooks": "./src/hooks.mjs",
+    "page": {
+      "title": "Voice Reply",
+      "titles": {
+        "zh": "语音播报"
+      },
+      "file": "ui/panel.html",
+      "service": {
+        "port": 3488,
+        "option": "panelPort"
+      }
+    },
+    "panels": [
+      {
+        "slot": "settings",
+        "title": "Voice Reply",
+        "titles": {
+          "zh": "语音播报"
+        },
+        "file": "ui/panel.html"
+      }
+    ],
+    "options": {
+      "panelPort": 3488
+    },
+    "icon": "data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2064%2064%22%3E%3Crect%20width%3D%2264%22%20height%3D%2264%22%20rx%3D%2214%22%20fill%3D%22%23141a22%22%2F%3E%3Cpath%20d%3D%22M15%2026h9l12-10v32L24%2038h-9a3%203%200%200%201-3-3v-6a3%203%200%200%201%203-3z%22%20fill%3D%22%238cd8ba%22%2F%3E%3Cpath%20d%3D%22M43%2023a12%2012%200%200%201%200%2018M49%2017a20%2020%200%200%201%200%2030%22%20stroke%3D%22%237ab0ff%22%20stroke-width%3D%224.5%22%20stroke-linecap%3D%22round%22%20fill%3D%22none%22%2F%3E%3C%2Fsvg%3E"
+  }
+}
