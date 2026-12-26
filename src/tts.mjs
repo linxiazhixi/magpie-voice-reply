@@ -286,52 +286,119 @@ function raceAbort(promise, signal, onAbort) {
   });
 }
 
-async function withTimeoutSignal(timeoutMs, externalSignal, fn) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(new Error("请求超时")), timeoutMs);
-  const onAbort = () => controller.abort(externalSignal?.reason || new Error("已取消"));
-  if (externalSignal) {
-    if (externalSignal.aborted) {
-      clearTimeout(timer);
-      throw makeAbortError(externalSignal.reason);
-    }
-    externalSignal.addEventListener("abort", onAbort, { once: true });
-  }
-  try {
-    return await fn(controller.signal);
-  } finally {
-    clearTimeout(timer);
-    if (externalSignal) externalSignal.removeEventListener("abort", onAbort);
-  }
+const TTS_TIMEOUTS = { headerTimeoutMs: 45_000, idleTimeoutMs: 20_000, totalTimeoutMs: 180_000 };
+const SECONDARY_AUDIO_TIMEOUTS = { headerTimeoutMs: 30_000, idleTimeoutMs: 20_000, totalTimeoutMs: 180_000 };
+const MODELS_DISCOVERY_TIMEOUTS = { headerTimeoutMs: 15_000, idleTimeoutMs: 10_000, totalTimeoutMs: 30_000 };
+const FISH_VOICES_TIMEOUTS = { headerTimeoutMs: 12_000, idleTimeoutMs: 10_000, totalTimeoutMs: 25_000 };
+const PROBE_VOICES_TIMEOUTS = { headerTimeoutMs: 8_000, idleTimeoutMs: 8_000, totalTimeoutMs: 15_000 };
+
+function resolveTimeouts(defaults, overrides) {
+  if (!overrides) return defaults;
+  return {
+    headerTimeoutMs: Number.isFinite(overrides.headerTimeoutMs) && overrides.headerTimeoutMs > 0 ? overrides.headerTimeoutMs : defaults.headerTimeoutMs,
+    idleTimeoutMs: Number.isFinite(overrides.idleTimeoutMs) && overrides.idleTimeoutMs > 0 ? overrides.idleTimeoutMs : defaults.idleTimeoutMs,
+    totalTimeoutMs: Number.isFinite(overrides.totalTimeoutMs) && overrides.totalTimeoutMs > 0 ? overrides.totalTimeoutMs : defaults.totalTimeoutMs,
+  };
 }
 
 function cancelResponseBody(res) {
   try { res?.body?.cancel?.().catch(() => {}); } catch {}
 }
 
-function readResponseText(res, signal) {
-  return raceAbort(res.text(), signal, () => cancelResponseBody(res));
+export async function readResponseBufferWithIdleTimeout(res, signal, idleTimeoutMs = 20_000) {
+  const effectiveIdle = Number.isFinite(idleTimeoutMs) && idleTimeoutMs > 0 ? idleTimeoutMs : 20_000;
+  const bodyController = new AbortController();
+  const onOuterAbort = () => bodyController.abort(signal?.reason || new Error("已取消"));
+  if (signal) {
+    if (signal.aborted) {
+      cancelResponseBody(res);
+      throw makeAbortError(signal.reason);
+    }
+    signal.addEventListener("abort", onOuterAbort, { once: true });
+  }
+
+  let idleTimer = null;
+  const resetIdleTimer = () => {
+    if (idleTimer) clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => bodyController.abort(new Error("响应体接收超时")), effectiveIdle);
+  };
+
+  if (!res?.body || typeof res.body.getReader !== "function") {
+    resetIdleTimer();
+    try {
+      const ab = await raceAbort(res.arrayBuffer(), bodyController.signal, () => cancelResponseBody(res));
+      return Buffer.from(ab);
+    } finally {
+      if (idleTimer) clearTimeout(idleTimer);
+      if (signal) signal.removeEventListener("abort", onOuterAbort);
+    }
+  }
+
+  const reader = res.body.getReader();
+  const chunks = [];
+  resetIdleTimer();
+  try {
+    while (true) {
+      const { done, value } = await raceAbort(reader.read(), bodyController.signal, () => {
+        try { reader.cancel().catch(() => {}); } catch {}
+      });
+      if (done) break;
+      if (value && value.byteLength > 0) {
+        chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+        resetIdleTimer();
+      }
+    }
+    return Buffer.concat(chunks);
+  } finally {
+    if (idleTimer) clearTimeout(idleTimer);
+    if (signal) signal.removeEventListener("abort", onOuterAbort);
+    try { reader.releaseLock(); } catch {}
+  }
 }
 
-function readResponseJson(res, signal) {
-  return raceAbort(res.json(), signal, () => cancelResponseBody(res));
+async function readResponseText(res, signal, idleTimeoutMs) {
+  const buf = await readResponseBufferWithIdleTimeout(res, signal, idleTimeoutMs);
+  return buf.toString("utf8");
 }
 
-function readResponseArrayBuffer(res, signal) {
-  return raceAbort(res.arrayBuffer(), signal, () => cancelResponseBody(res));
+async function readResponseJson(res, signal, idleTimeoutMs) {
+  const text = await readResponseText(res, signal, idleTimeoutMs);
+  return JSON.parse(text);
 }
 
-async function fetchJsonOrBinaryWithTimeout(url, init, timeoutMs, externalSignal, handler) {
-  return withTimeoutSignal(timeoutMs, externalSignal, async (combinedSignal) => {
-    const res = await raceAbort(fetch(url, { ...init, signal: combinedSignal }), combinedSignal);
-    return handler(res, combinedSignal);
-  });
+async function readResponseArrayBuffer(res, signal, idleTimeoutMs) {
+  return readResponseBufferWithIdleTimeout(res, signal, idleTimeoutMs);
 }
 
-async function extractAudioFromResponse(res, fallbackFormat, signal, label) {
+async function fetchWithStagedTimeout(url, init, timeouts, externalSignal, handler) {
+  const cfg = resolveTimeouts(TTS_TIMEOUTS, timeouts);
+  const controller = new AbortController();
+  const onAbort = () => controller.abort(externalSignal?.reason || new Error("已取消"));
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      throw makeAbortError(externalSignal.reason);
+    }
+    externalSignal.addEventListener("abort", onAbort, { once: true });
+  }
+
+  const totalTimer = setTimeout(() => controller.abort(new Error("请求超时")), cfg.totalTimeoutMs);
+  const headerTimer = setTimeout(() => controller.abort(new Error("等待响应头超时")), cfg.headerTimeoutMs);
+
+  try {
+    const res = await raceAbort(fetch(url, { ...init, signal: controller.signal }), controller.signal);
+    clearTimeout(headerTimer);
+    return await handler(res, controller.signal, cfg.idleTimeoutMs);
+  } finally {
+    clearTimeout(headerTimer);
+    clearTimeout(totalTimer);
+    if (externalSignal) externalSignal.removeEventListener("abort", onAbort);
+  }
+}
+
+async function extractAudioFromResponse(res, fallbackFormat, signal, label, idleTimeoutMs = TTS_TIMEOUTS.idleTimeoutMs) {
   const ct = String(res.headers.get("content-type") || "").toLowerCase();
   if (ct.includes("application/json")) {
-    const data = await readResponseJson(res, signal);
+    const data = await readResponseJson(res, signal, idleTimeoutMs);
     const extracted = extractAudioFromJson(data);
     if (!extracted) {
       throw new Error(`${label} 返回的 JSON 中未找到音频数据（请确认所选模型支持音频输出）`);
@@ -340,23 +407,29 @@ async function extractAudioFromResponse(res, fallbackFormat, signal, label) {
       return { buffer: extracted.buffer, ext: extFromFormat(extracted.format || fallbackFormat) };
     }
     if (extracted.url) {
-      return fetchJsonOrBinaryWithTimeout(extracted.url, { method: "GET" }, 25_000, signal, async (aRes, aSignal) => {
-        if (!aRes.ok) {
-          cancelResponseBody(aRes);
-          throw new Error(`下载音频 URL 失败 HTTP ${aRes.status}`);
+      return fetchWithStagedTimeout(
+        extracted.url,
+        { method: "GET" },
+        { ...SECONDARY_AUDIO_TIMEOUTS, idleTimeoutMs },
+        signal,
+        async (aRes, aSignal, aIdle) => {
+          if (!aRes.ok) {
+            cancelResponseBody(aRes);
+            throw new Error(`下载音频 URL 失败 HTTP ${aRes.status}`);
+          }
+          const buf = await readResponseArrayBuffer(aRes, aSignal, aIdle);
+          if (buf.length < 64) throw new Error(`${label} 音频链接返回空数据`);
+          return { buffer: buf, ext: extFromFormat(extracted.format || fallbackFormat) };
         }
-        const buf = Buffer.from(await readResponseArrayBuffer(aRes, aSignal));
-        if (buf.length < 64) throw new Error(`${label} 音频链接返回空数据`);
-        return { buffer: buf, ext: extFromFormat(extracted.format || fallbackFormat) };
-      });
+      );
     }
   }
-  const buf = Buffer.from(await readResponseArrayBuffer(res, signal));
+  const buf = await readResponseArrayBuffer(res, signal, idleTimeoutMs);
   if (buf.length < 128) throw new Error(`${label} 返回了空音频`);
   return { buffer: buf, ext: extFromFormat(fallbackFormat) };
 }
 
-async function synthesizeFish(profile, text, signal) {
+async function synthesizeFish(profile, text, signal, timeouts) {
   const apiKey = resolveApiKey(profile);
   if (!apiKey) {
     throw new Error("Fish Audio 缺少 API Key（请在配置中填写或设置环境变量）");
@@ -377,20 +450,20 @@ async function synthesizeFish(profile, text, signal) {
     model,
     ...(isObject(profile.extraHeaders) ? profile.extraHeaders : {}),
   };
-  return fetchJsonOrBinaryWithTimeout(url, {
+  return fetchWithStagedTimeout(url, {
     method: "POST",
     headers,
     body: JSON.stringify(body),
-  }, 25_000, signal, async (res, combinedSignal) => {
+  }, resolveTimeouts(TTS_TIMEOUTS, timeouts), signal, async (res, combinedSignal, idleTimeoutMs) => {
     if (!res.ok) {
-      const errText = (await readResponseText(res, combinedSignal).catch(() => "")).slice(0, 220);
+      const errText = (await readResponseText(res, combinedSignal, idleTimeoutMs).catch(() => "")).slice(0, 220);
       throw new Error(`Fish Audio HTTP ${res.status}: ${errText || res.statusText}`);
     }
-    return extractAudioFromResponse(res, format, combinedSignal, "Fish Audio");
+    return extractAudioFromResponse(res, format, combinedSignal, "Fish Audio", idleTimeoutMs);
   });
 }
 
-async function synthesizeOpenAiCompat(profile, text, signal) {
+async function synthesizeOpenAiCompat(profile, text, signal, timeouts) {
   const url = resolveEndpointUrl(profile.apiBase, "openai_compat", profile.autoAppendV1 !== false, "tts");
   if (!url) throw new Error("未填写 OpenAI TTS 的 API 地址");
   const apiKey = resolveApiKey(profile);
@@ -408,20 +481,20 @@ async function synthesizeOpenAiCompat(profile, text, signal) {
     ...(profile.speed ? { speed: Number(profile.speed) } : {}),
     ...(isObject(profile.extraBody) ? profile.extraBody : {}),
   };
-  return fetchJsonOrBinaryWithTimeout(url, {
+  return fetchWithStagedTimeout(url, {
     method: "POST",
     headers,
     body: JSON.stringify(body),
-  }, 25_000, signal, async (res, combinedSignal) => {
+  }, resolveTimeouts(TTS_TIMEOUTS, timeouts), signal, async (res, combinedSignal, idleTimeoutMs) => {
     if (!res.ok) {
-      const errText = (await readResponseText(res, combinedSignal).catch(() => "")).slice(0, 220);
+      const errText = (await readResponseText(res, combinedSignal, idleTimeoutMs).catch(() => "")).slice(0, 220);
       throw new Error(`OpenAI TTS HTTP ${res.status}: ${errText || res.statusText}`);
     }
-    return extractAudioFromResponse(res, format, combinedSignal, "OpenAI TTS");
+    return extractAudioFromResponse(res, format, combinedSignal, "OpenAI TTS", idleTimeoutMs);
   });
 }
 
-async function synthesizeOpenAiChat(profile, text, signal) {
+async function synthesizeOpenAiChat(profile, text, signal, timeouts) {
   const url = resolveEndpointUrl(profile.apiBase, "openai_chat", profile.autoAppendV1 !== false, "tts");
   if (!url) throw new Error("未填写 OpenAI Chat Completions 的 API 地址");
   const apiKey = resolveApiKey(profile);
@@ -460,20 +533,20 @@ async function synthesizeOpenAiChat(profile, text, signal) {
     ...(isObject(profile.extraBody) ? profile.extraBody : {}),
   };
 
-  return fetchJsonOrBinaryWithTimeout(url, {
+  return fetchWithStagedTimeout(url, {
     method: "POST",
     headers,
     body: JSON.stringify(body),
-  }, 30_000, signal, async (res, combinedSignal) => {
+  }, resolveTimeouts(TTS_TIMEOUTS, timeouts), signal, async (res, combinedSignal, idleTimeoutMs) => {
     if (!res.ok) {
-      const errText = (await readResponseText(res, combinedSignal).catch(() => "")).slice(0, 220);
+      const errText = (await readResponseText(res, combinedSignal, idleTimeoutMs).catch(() => "")).slice(0, 220);
       throw new Error(`Chat Completions TTS HTTP ${res.status}: ${errText || res.statusText}`);
     }
-    return extractAudioFromResponse(res, format, combinedSignal, "Chat Completions");
+    return extractAudioFromResponse(res, format, combinedSignal, "Chat Completions", idleTimeoutMs);
   });
 }
 
-async function synthesizeOpenAiResponses(profile, text, signal) {
+async function synthesizeOpenAiResponses(profile, text, signal, timeouts) {
   const url = resolveEndpointUrl(profile.apiBase, "openai_responses", profile.autoAppendV1 !== false, "tts");
   if (!url) throw new Error("未填写 OpenAI Responses 的 API 地址");
   const apiKey = resolveApiKey(profile);
@@ -494,20 +567,20 @@ async function synthesizeOpenAiResponses(profile, text, signal) {
     input: text,
     ...(isObject(profile.extraBody) ? profile.extraBody : {}),
   };
-  return fetchJsonOrBinaryWithTimeout(url, {
+  return fetchWithStagedTimeout(url, {
     method: "POST",
     headers,
     body: JSON.stringify(body),
-  }, 30_000, signal, async (res, combinedSignal) => {
+  }, resolveTimeouts(TTS_TIMEOUTS, timeouts), signal, async (res, combinedSignal, idleTimeoutMs) => {
     if (!res.ok) {
-      const errText = (await readResponseText(res, combinedSignal).catch(() => "")).slice(0, 220);
+      const errText = (await readResponseText(res, combinedSignal, idleTimeoutMs).catch(() => "")).slice(0, 220);
       throw new Error(`Responses TTS HTTP ${res.status}: ${errText || res.statusText}`);
     }
-    return extractAudioFromResponse(res, format, combinedSignal, "OpenAI Responses");
+    return extractAudioFromResponse(res, format, combinedSignal, "OpenAI Responses", idleTimeoutMs);
   });
 }
 
-async function synthesizeAnthropicMessages(profile, text, signal) {
+async function synthesizeAnthropicMessages(profile, text, signal, timeouts) {
   const url = resolveEndpointUrl(profile.apiBase, "anthropic_messages", profile.autoAppendV1 !== false, "tts");
   if (!url) throw new Error("未填写 Anthropic Messages 的 API 地址");
   const apiKey = resolveApiKey(profile);
@@ -526,20 +599,20 @@ async function synthesizeAnthropicMessages(profile, text, signal) {
     ...(profile.voice || format ? { audio: { format, ...(profile.voice ? { voice: profile.voice } : {}) } } : {}),
     ...(isObject(profile.extraBody) ? profile.extraBody : {}),
   };
-  return fetchJsonOrBinaryWithTimeout(url, {
+  return fetchWithStagedTimeout(url, {
     method: "POST",
     headers,
     body: JSON.stringify(body),
-  }, 30_000, signal, async (res, combinedSignal) => {
+  }, resolveTimeouts(TTS_TIMEOUTS, timeouts), signal, async (res, combinedSignal, idleTimeoutMs) => {
     if (!res.ok) {
-      const errText = (await readResponseText(res, combinedSignal).catch(() => "")).slice(0, 220);
+      const errText = (await readResponseText(res, combinedSignal, idleTimeoutMs).catch(() => "")).slice(0, 220);
       throw new Error(`Anthropic Messages HTTP ${res.status}: ${errText || res.statusText}`);
     }
-    return extractAudioFromResponse(res, format, combinedSignal, "Anthropic Messages");
+    return extractAudioFromResponse(res, format, combinedSignal, "Anthropic Messages", idleTimeoutMs);
   });
 }
 
-async function synthesizeCustomHttp(profile, text, signal) {
+async function synthesizeCustomHttp(profile, text, signal, timeouts) {
   const url = resolveEndpointUrl(profile.apiBase, "custom_http", profile.autoAppendV1 !== false, "tts");
   if (!url) throw new Error("自定义 HTTP TTS 未填写请求 URL");
   const apiKey = resolveApiKey(profile);
@@ -566,16 +639,16 @@ async function synthesizeCustomHttp(profile, text, signal) {
     );
     init.body = JSON.stringify(payload);
   }
-  const buf = await fetchJsonOrBinaryWithTimeout(resolvedUrl, init, 25_000, signal, async (res, combinedSignal) => {
+  const buf = await fetchWithStagedTimeout(resolvedUrl, init, resolveTimeouts(TTS_TIMEOUTS, timeouts), signal, async (res, combinedSignal, idleTimeoutMs) => {
     if (!res.ok) {
-      const errText = (await readResponseText(res, combinedSignal).catch(() => "")).slice(0, 220);
+      const errText = (await readResponseText(res, combinedSignal, idleTimeoutMs).catch(() => "")).slice(0, 220);
       throw new Error(`自定义 TTS HTTP ${res.status}: ${errText || res.statusText}`);
     }
     const responseType = profile.responseType || "binary";
     if (responseType === "binary") {
-      return Buffer.from(await readResponseArrayBuffer(res, combinedSignal));
+      return readResponseArrayBuffer(res, combinedSignal, idleTimeoutMs);
     }
-    const data = await readResponseJson(res, combinedSignal);
+    const data = await readResponseJson(res, combinedSignal, idleTimeoutMs);
     const fieldVal = getByDotPath(data, profile.responseField || "audio");
     if (typeof fieldVal !== "string" || !fieldVal) {
       throw new Error(`自定义 TTS 响应中未找到字段 ${profile.responseField || "audio"}`);
@@ -584,13 +657,19 @@ async function synthesizeCustomHttp(profile, text, signal) {
       return decodeBase64Audio(fieldVal);
     }
     if (responseType === "json_url") {
-      return fetchJsonOrBinaryWithTimeout(fieldVal, { method: "GET" }, 25_000, combinedSignal, async (audioRes, aSignal) => {
-        if (!audioRes.ok) {
-          cancelResponseBody(audioRes);
-          throw new Error(`拉取音频 URL 失败 HTTP ${audioRes.status}`);
+      return fetchWithStagedTimeout(
+        fieldVal,
+        { method: "GET" },
+        { ...SECONDARY_AUDIO_TIMEOUTS, idleTimeoutMs },
+        combinedSignal,
+        async (audioRes, aSignal, aIdle) => {
+          if (!audioRes.ok) {
+            cancelResponseBody(audioRes);
+            throw new Error(`拉取音频 URL 失败 HTTP ${audioRes.status}`);
+          }
+          return readResponseArrayBuffer(audioRes, aSignal, aIdle);
         }
-        return Buffer.from(await readResponseArrayBuffer(audioRes, aSignal));
-      });
+      );
     }
     return null;
   });
@@ -774,12 +853,12 @@ export async function fetchModelsForProfile(profile) {
     ...(isObject(profile.headers) ? interpolateTemplate(profile.headers, { api_key: apiKey }) : {}),
   };
 
-  const data = await fetchJsonOrBinaryWithTimeout(url, { method: "GET", headers }, 15_000, undefined, async (res, combinedSignal) => {
+  const data = await fetchWithStagedTimeout(url, { method: "GET", headers }, MODELS_DISCOVERY_TIMEOUTS, undefined, async (res, combinedSignal, idleTimeoutMs) => {
     if (!res.ok) {
-      const errText = (await readResponseText(res, combinedSignal).catch(() => "")).slice(0, 180);
+      const errText = (await readResponseText(res, combinedSignal, idleTimeoutMs).catch(() => "")).slice(0, 180);
       throw new Error(`拉取模型列表失败 HTTP ${res.status} (${url}): ${errText || res.statusText}`);
     }
-    return readResponseJson(res, combinedSignal);
+    return readResponseJson(res, combinedSignal, idleTimeoutMs);
   });
   const list = Array.isArray(data?.data) ? data.data
     : Array.isArray(data?.models) ? data.models
@@ -870,12 +949,12 @@ export async function fetchVoicesForProfile(profile) {
     // 1. User's own / cloned voices
     if (apiKey) {
       try {
-        const selfJson = await fetchJsonOrBinaryWithTimeout(`${origin}/model?self=true&page_size=50`, { method: "GET", headers }, 12_000, undefined, async (selfRes, combinedSignal) => {
+        const selfJson = await fetchWithStagedTimeout(`${origin}/model?self=true&page_size=50`, { method: "GET", headers }, FISH_VOICES_TIMEOUTS, undefined, async (selfRes, combinedSignal, idleTimeoutMs) => {
           if (!selfRes.ok) {
             cancelResponseBody(selfRes);
             return null;
           }
-          return readResponseJson(selfRes, combinedSignal);
+          return readResponseJson(selfRes, combinedSignal, idleTimeoutMs);
         });
         if (selfJson) {
           const items = Array.isArray(selfJson?.items) ? selfJson.items : Array.isArray(selfJson) ? selfJson : [];
@@ -891,12 +970,12 @@ export async function fetchVoicesForProfile(profile) {
 
     // 2. Popular public voices
     try {
-      const pubJson = await fetchJsonOrBinaryWithTimeout(`${origin}/model?page_size=25&sort_by=task_count`, { method: "GET", headers }, 12_000, undefined, async (pubRes, combinedSignal) => {
+      const pubJson = await fetchWithStagedTimeout(`${origin}/model?page_size=25&sort_by=task_count`, { method: "GET", headers }, FISH_VOICES_TIMEOUTS, undefined, async (pubRes, combinedSignal, idleTimeoutMs) => {
         if (!pubRes.ok) {
           cancelResponseBody(pubRes);
           return null;
         }
-        return readResponseJson(pubRes, combinedSignal);
+        return readResponseJson(pubRes, combinedSignal, idleTimeoutMs);
       });
       if (pubJson) {
         const items = Array.isArray(pubJson?.items) ? pubJson.items : Array.isArray(pubJson) ? pubJson : [];
@@ -936,12 +1015,12 @@ export async function fetchVoicesForProfile(profile) {
     for (const p of candidatePaths) {
       const target = `${prefix}${p}`;
       try {
-        const data = await fetchJsonOrBinaryWithTimeout(target, { method: "GET", headers }, 8_000, undefined, async (res, combinedSignal) => {
+        const data = await fetchWithStagedTimeout(target, { method: "GET", headers }, PROBE_VOICES_TIMEOUTS, undefined, async (res, combinedSignal, idleTimeoutMs) => {
           if (!res.ok) {
             cancelResponseBody(res);
             return null;
           }
-          return readResponseJson(res, combinedSignal);
+          return readResponseJson(res, combinedSignal, idleTimeoutMs);
         });
         if (!data) continue;
         const items = Array.isArray(data?.result) ? data.result
@@ -1015,7 +1094,7 @@ export async function fetchVoicesForProfile(profile) {
   };
 }
 
-export async function synthesizeToFile(profile, text, signal) {
+export async function synthesizeToFile(profile, text, signal, timeouts) {
   mkdirSync(AUDIO_TEMP_DIR, { recursive: true });
   const id = randomBytes(6).toString("hex");
   if (profile.type === "edge") {
@@ -1025,17 +1104,17 @@ export async function synthesizeToFile(profile, text, signal) {
   }
   let result;
   if (profile.type === "fish") {
-    result = await synthesizeFish(profile, text, signal);
+    result = await synthesizeFish(profile, text, signal, timeouts);
   } else if (profile.type === "openai_chat") {
-    result = await synthesizeOpenAiChat(profile, text, signal);
+    result = await synthesizeOpenAiChat(profile, text, signal, timeouts);
   } else if (profile.type === "openai_responses") {
-    result = await synthesizeOpenAiResponses(profile, text, signal);
+    result = await synthesizeOpenAiResponses(profile, text, signal, timeouts);
   } else if (profile.type === "anthropic_messages") {
-    result = await synthesizeAnthropicMessages(profile, text, signal);
+    result = await synthesizeAnthropicMessages(profile, text, signal, timeouts);
   } else if (profile.type === "custom_http") {
-    result = await synthesizeCustomHttp(profile, text, signal);
+    result = await synthesizeCustomHttp(profile, text, signal, timeouts);
   } else {
-    result = await synthesizeOpenAiCompat(profile, text, signal);
+    result = await synthesizeOpenAiCompat(profile, text, signal, timeouts);
   }
   const filePath = join(AUDIO_TEMP_DIR, `tts-${id}.${result.ext}`);
   writeFileSync(filePath, result.buffer);

@@ -836,8 +836,45 @@ describe("server API & custom TTS synthesis", () => {
     expect(spoken.length).toBe(2);
   });
 
-  test("Fix 4: aborts stalled TTS response body promptly after headers arrive", async () => {
-    const server = Bun.serve({
+  test("Fix 4: staged timeouts allow slow continuous streams while timing out stalled bodies and honoring abort", async () => {
+    // 4a: Slow continuous stream succeeds because each chunk resets idle timeout
+    const slowStreamServer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch() {
+        await new Promise((r) => setTimeout(r, 80));
+        const stream = new ReadableStream({
+          async start(controller) {
+            for (let i = 0; i < 6; i++) {
+              await new Promise((r) => setTimeout(r, 50));
+              controller.enqueue(new Uint8Array(32).fill(i + 1));
+            }
+            controller.close();
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { "Content-Type": "audio/mpeg" },
+        });
+      },
+    });
+    try {
+      const f = await synthesizeToFile({
+        type: "openai_compat",
+        apiBase: `http://127.0.0.1:${slowStreamServer.port}/v1`,
+        apiKey: "k",
+        model: "tts-1",
+        voice: "alloy",
+        format: "mp3",
+      }, "流式慢传输测试", undefined, { headerTimeoutMs: 200, idleTimeoutMs: 150, totalTimeoutMs: 2000 });
+      expect(f.endsWith(".mp3")).toBe(true);
+      rmSync(f, { force: true });
+    } finally {
+      slowStreamServer.stop(true);
+    }
+
+    // 4b: Mid-body stall times out promptly with idleTimeoutMs
+    const stallServer = Bun.serve({
       hostname: "127.0.0.1",
       port: 0,
       fetch() {
@@ -854,6 +891,25 @@ describe("server API & custom TTS synthesis", () => {
       },
     });
     try {
+      const startedIdle = Date.now();
+      let idleErr = null;
+      try {
+        await synthesizeToFile({
+          type: "openai_compat",
+          apiBase: `http://127.0.0.1:${stallServer.port}/v1`,
+          apiKey: "k",
+          model: "tts-1",
+          voice: "alloy",
+          format: "mp3",
+        }, "空闲超时测试", undefined, { headerTimeoutMs: 500, idleTimeoutMs: 120, totalTimeoutMs: 2000 });
+      } catch (err) {
+        idleErr = err;
+      }
+      expect(idleErr).not.toBeNull();
+      expect(String(idleErr?.message || idleErr)).toContain("响应体接收超时");
+      expect(Date.now() - startedIdle).toBeLessThan(1000);
+
+      // 4c: External abort cancels immediately during body stall
       const ac = new AbortController();
       const started = Date.now();
       const timer = setTimeout(() => ac.abort(new Error("user_stop")), 120);
@@ -861,7 +917,7 @@ describe("server API & custom TTS synthesis", () => {
       try {
         await synthesizeToFile({
           type: "openai_compat",
-          apiBase: `http://127.0.0.1:${server.port}/v1`,
+          apiBase: `http://127.0.0.1:${stallServer.port}/v1`,
           apiKey: "k",
           model: "tts-1",
           voice: "alloy",
@@ -876,7 +932,7 @@ describe("server API & custom TTS synthesis", () => {
       expect(caught).not.toBeNull();
       expect(elapsed).toBeLessThan(1500);
     } finally {
-      server.stop(true);
+      stallServer.stop(true);
     }
   });
 
