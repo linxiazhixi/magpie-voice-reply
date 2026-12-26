@@ -259,6 +259,9 @@ export function isAuxiliaryRequestBody(req) {
 
   // Inspect both the start AND the tail of messages/input because Claude Code
   // places [SUGGESTION MODE: ...] and /compact prompts at the end to reuse cache.
+  if (typeof req.input === "string" && req.input.trim()) {
+    promptSamples.push(sampleLongText(req.input, 700));
+  }
   const msgList = Array.isArray(req.messages) ? req.messages : Array.isArray(req.input) ? req.input : [];
   if (msgList.length > 0) {
     const indices = new Set();
@@ -299,6 +302,10 @@ export function isRealUserMessageRequest(req) {
   if (!isObject(req)) return false;
   if (isAuxiliaryRequestBody(req)) return false;
 
+  if (typeof req.input === "string") {
+    return req.input.trim().length > 0;
+  }
+
   const msgList = Array.isArray(req.messages) ? req.messages : Array.isArray(req.input) ? req.input : [];
   if (msgList.length === 0) return false;
 
@@ -306,6 +313,9 @@ export function isRealUserMessageRequest(req) {
   if (!isObject(last)) return false;
   const itemType = String(last.type || "").toLowerCase();
   if (itemType === "function_call_output" || itemType === "tool_result") return false;
+  if (itemType === "input_text" && typeof last.text === "string") {
+    return last.text.trim().length > 0;
+  }
 
   const role = String(last.role || "").toLowerCase();
   if (role !== "user") return false;

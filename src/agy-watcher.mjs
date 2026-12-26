@@ -9,11 +9,47 @@ import { cleanTextForSpeech } from "./text-extractor.mjs";
 
 const TAIL_BYTES = 64 * 1024;
 
-export function createAntigravityWatcher({ store, engine, pollMs = 700 } = {}) {
+export function createAntigravityWatcher({ store, engine, pollMs = 700, freshNewFileWindowMs = 15_000, now = () => Date.now() } = {}) {
   // filePath -> { size, mtimeMs, maxStepIndex, maxUserStep }
   const tracked = new Map();
   let timer = null;
   let initialized = false;
+
+  function parseRecordTimestampMs(r) {
+    const raw = r?.created_at || r?.timestamp || r?.updated_at;
+    if (typeof raw === "number" && Number.isFinite(raw)) return raw;
+    if (typeof raw !== "string" || !raw.trim()) return Number.NaN;
+    const ms = Date.parse(raw);
+    return Number.isFinite(ms) ? ms : Number.NaN;
+  }
+
+  function isHistoricalNewFile(file, records, nowMs) {
+    if (file.size > TAIL_BYTES) return true;
+    const cutoff = nowMs - freshNewFileWindowMs;
+    const timestamps = [];
+    let latestDoneTs = Number.NaN;
+    let userCount = 0;
+    let doneReplyCount = 0;
+    for (const r of records) {
+      const ts = parseRecordTimestampMs(r);
+      if (Number.isFinite(ts)) timestamps.push(ts);
+      if (r.type === "USER_INPUT") userCount++;
+      if (r.type === "PLANNER_RESPONSE" && r.status === "DONE") {
+        doneReplyCount++;
+        if (Number.isFinite(ts) && (!Number.isFinite(latestDoneTs) || ts > latestDoneTs)) {
+          latestDoneTs = ts;
+        }
+      }
+    }
+    if (timestamps.length > 0) {
+      if (Math.min(...timestamps) < cutoff) return true;
+      if (doneReplyCount > 0 && Number.isFinite(latestDoneTs) && latestDoneTs < cutoff) return true;
+      return false;
+    }
+    if (nowMs - file.mtimeMs > freshNewFileWindowMs) return true;
+    if (userCount >= 2 || doneReplyCount >= 2) return true;
+    return false;
+  }
 
   function listTranscriptFiles(brainDir) {
     const files = [];
@@ -83,13 +119,20 @@ export function createAntigravityWatcher({ store, engine, pollMs = 700 } = {}) {
     let maxStep = prev ? prev.maxStepIndex : -1;
     let maxUserStep = prev ? prev.maxUserStep : -1;
 
-    // On initial snapshot (startup) we only record existing step_index values
-    // and never replay historical messages or trigger stopOnNewMessage.
-    if (!initialized && !prev) {
+    // On initial snapshot (startup) or when a newly discovered transcript file
+    // already holds historical records (e.g. branched/imported/restored session),
+    // only record existing step_index baselines and never replay history or
+    // trigger stopOnNewMessage. Brand-new sessions with only fresh records within
+    // freshNewFileWindowMs proceed normally so fast first replies are still spoken.
+    if (!prev && (!initialized || isHistoricalNewFile(file, records, now()))) {
       for (const r of records) {
         if (Number.isSafeInteger(r.step_index)) {
-          if (r.step_index > maxStep) maxStep = r.step_index;
-          if (r.type === "USER_INPUT" && r.step_index > maxUserStep) maxUserStep = r.step_index;
+          if ((!r.status || r.status === "DONE") && r.step_index > maxStep) {
+            maxStep = r.step_index;
+          }
+          if (r.type === "USER_INPUT" && r.step_index > maxUserStep) {
+            maxUserStep = r.step_index;
+          }
         }
       }
       tracked.set(file.path, { size: file.size, mtimeMs: file.mtimeMs, maxStepIndex: maxStep, maxUserStep });
@@ -97,6 +140,7 @@ export function createAntigravityWatcher({ store, engine, pollMs = 700 } = {}) {
     }
 
     const cfg = store.getConfig();
+    const skipToolTurns = cfg.toolCallTurnMode ? cfg.toolCallTurnMode === "skip" : Boolean(cfg.skipToolOnlyTurns);
     const freshReplies = [];
     let sawNewUserInput = false;
 
@@ -116,7 +160,7 @@ export function createAntigravityWatcher({ store, engine, pollMs = 700 } = {}) {
 
       if (r.type !== "PLANNER_RESPONSE" || r.status !== "DONE") continue;
       const hasTools = Array.isArray(r.tool_calls) && r.tool_calls.length > 0;
-      if (cfg.skipToolOnlyTurns && hasTools) continue;
+      if (skipToolTurns && hasTools) continue;
       if (typeof r.content !== "string" || !r.content.trim()) continue;
 
       const cleaned = cleanTextForSpeech(r.content, {

@@ -1384,9 +1384,12 @@ class FloatingBallApp:
 def main():
     parser = argparse.ArgumentParser(description="Magpie Voice Reply floating toggle ball")
     parser.add_argument("--url", required=True)
-    parser.add_argument("--token", required=True)
+    parser.add_argument("--token", default="")
     args = parser.parse_args()
-    app = FloatingBallApp(args.url, args.token)
+    token = os.environ.pop("MAGPIE_VOICE_BALL_TOKEN", "") or args.token
+    if not token:
+        raise SystemExit("Missing MAGPIE_VOICE_BALL_TOKEN")
+    app = FloatingBallApp(args.url, token)
     app.run()
 
 

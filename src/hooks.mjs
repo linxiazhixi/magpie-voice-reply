@@ -85,7 +85,8 @@ export function createVoiceHooks(getHost = voiceReplyHost) {
         if (!agentId || !cfg.enabled) return;
         const agent = host.store.getAgent(agentId);
         if (!agent || !agent.attached) return;
-        if (cfg.skipToolOnlyTurns && extracted.hasToolCalls) return;
+        const skipToolTurns = cfg.toolCallTurnMode ? cfg.toolCallTurnMode === "skip" : Boolean(cfg.skipToolOnlyTurns);
+        if (skipToolTurns && extracted.hasToolCalls) return;
         if (auxiliary) return;
 
         const cleaned = cleanTextForSpeech(extracted.text, {

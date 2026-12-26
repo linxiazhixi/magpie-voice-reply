@@ -16,6 +16,7 @@ import { createVoiceHooks } from "../src/hooks.mjs";
 import { createAntigravityWatcher } from "../src/agy-watcher.mjs";
 import { createVoiceServer } from "../src/server.mjs";
 import {
+  createVoiceEngine,
   fetchModelsForProfile,
   fetchVoicesForProfile,
   formatPythonError,
@@ -675,6 +676,334 @@ describe("server API & custom TTS synthesis", () => {
       rmSync(fAnt, { force: true });
     } finally {
       mock.stop(true);
+    }
+  });
+
+  test("Fix 1A: ignores historical new transcript while speaking fresh brand-new session reply", async () => {
+    const dir = makeTempDir();
+    const brain = join(dir, "brain");
+    mkdirSync(brain, { recursive: true });
+
+    const store = createVoiceStore({ dataDirectory: dir });
+    store.updateConfig({ antigravityBrainDir: brain });
+    store.updateAgent("antigravity", { attached: true, speaking: true });
+    store.setForegroundAgent("antigravity");
+
+    const spoken = [];
+    const stoppedAgents = [];
+    const watcher = createAntigravityWatcher({
+      store,
+      engine: {
+        speak: async (arg) => { spoken.push(arg); return { ok: true }; },
+        stopAgent: (aid) => { stoppedAgents.push(aid); },
+      },
+      pollMs: 50,
+    });
+    watcher.sync();
+    await new Promise((r) => setTimeout(r, 90));
+
+    // Historical session added AFTER startup (old created_at) must neither speak nor trigger stopOnNewMessage
+    const oldLogDir = join(brain, "conv-old", ".system_generated", "logs");
+    mkdirSync(oldLogDir, { recursive: true });
+    const oldLog = join(oldLogDir, "transcript.jsonl");
+    const oldTs = new Date(Date.now() - 10 * 60_000).toISOString();
+    const oldLine1 = JSON.stringify({ step_index: 1, type: "USER_INPUT", status: "DONE", created_at: oldTs, content: "旧问题" }) + "\n";
+    const oldLine2 = JSON.stringify({ step_index: 2, type: "PLANNER_RESPONSE", status: "DONE", created_at: oldTs, content: "旧历史回复绝不能朗读" }) + "\n";
+    writeFileSync(oldLog, oldLine1 + oldLine2, "utf8");
+    await new Promise((r) => setTimeout(r, 140));
+    expect(spoken.length).toBe(0);
+    expect(stoppedAgents.length).toBe(0);
+
+    // Subsequent genuinely new reply appended to that same session SHOULD be spoken
+    const nowTs = new Date().toISOString();
+    appendFileSync(oldLog, JSON.stringify({ step_index: 3, type: "PLANNER_RESPONSE", status: "DONE", created_at: nowTs, content: "这是恢复后的新回复。" }) + "\n", "utf8");
+    await new Promise((r) => setTimeout(r, 140));
+    expect(spoken.length).toBe(1);
+    expect(spoken[0].text).toBe("这是恢复后的新回复。");
+
+    // Brand-new session created AFTER startup with fresh timestamps SHOULD speak its fast first reply
+    const freshLogDir = join(brain, "conv-fresh", ".system_generated", "logs");
+    mkdirSync(freshLogDir, { recursive: true });
+    const freshLog = join(freshLogDir, "transcript.jsonl");
+    const freshTs = new Date().toISOString();
+    writeFileSync(
+      freshLog,
+      JSON.stringify({ step_index: 0, type: "USER_INPUT", status: "DONE", created_at: freshTs, content: "你好" }) + "\n" +
+      JSON.stringify({ step_index: 1, type: "PLANNER_RESPONSE", status: "DONE", created_at: freshTs, content: "你好，这是新会话首条快速回复。" }) + "\n",
+      "utf8"
+    );
+    await new Promise((r) => setTimeout(r, 140));
+    watcher.stop();
+    expect(spoken.length).toBe(2);
+    expect(spoken[1].text).toBe("你好，这是新会话首条快速回复。");
+  });
+
+  test("Fix 2: recognizes OpenAI Responses string input as user message and detects aux string input", () => {
+    expect(isRealUserMessageRequest({ model: "gpt-5", input: "你好，帮我查一下" })).toBe(true);
+    expect(isRealUserMessageRequest({ model: "gpt-5", input: "   " })).toBe(false);
+    expect(isAuxiliaryRequestBody({ model: "gpt-5", input: "[SUGGESTION MODE: Suggest what the user might naturally type next into Claude Code.]" })).toBe(true);
+    expect(isRealUserMessageRequest({ model: "gpt-5", input: "[SUGGESTION MODE: Suggest what the user might naturally type next into Claude Code.]" })).toBe(false);
+  });
+
+  test("Fix 3: toolCallTurnMode toggles between skipping and speaking text+tool turns while keeping pure tool turns silent", async () => {
+    const dir = makeTempDir();
+    const brain = join(dir, "brain");
+    mkdirSync(brain, { recursive: true });
+    const store = createVoiceStore({ dataDirectory: dir });
+    store.updateConfig({ antigravityBrainDir: brain });
+    store.updateAgent("codex", { attached: true, speaking: true });
+    store.updateAgent("antigravity", { attached: true, speaking: true });
+    store.setForegroundAgent("codex");
+
+    // Default mode is "skip" (quiet)
+    expect(store.getConfig().toolCallTurnMode).toBe("skip");
+    expect(store.getConfig().skipToolOnlyTurns).toBe(true);
+
+    // Legacy boolean patch maps cleanly to toolCallTurnMode
+    store.updateConfig({ skipToolOnlyTurns: false });
+    expect(store.getConfig().toolCallTurnMode).toBe("speak_text");
+    expect(store.getConfig().skipToolOnlyTurns).toBe(false);
+    store.updateConfig({ skipToolOnlyTurns: true });
+    expect(store.getConfig().toolCallTurnMode).toBe("skip");
+
+    const spoken = [];
+    const hooks = createVoiceHooks(() => ({
+      store,
+      engine: {
+        getPlaybackStatus: () => ({ speaking: false, agentId: "", queued: 0 }),
+        speak: async (arg) => { spoken.push(arg); return { ok: true }; },
+      },
+    }));
+
+    const textAndToolReply = {
+      stop_reason: "tool_use",
+      content: [
+        { type: "text", text: "我先帮你看一下代码。" },
+        { type: "tool_use", id: "t1", name: "read_file", input: {} },
+      ],
+    };
+    const pureToolReply = {
+      stop_reason: "tool_use",
+      content: [{ type: "tool_use", id: "t2", name: "read_file", input: {} }],
+    };
+
+    // Quiet mode skips text+tool turn
+    await hooks.onResponse(textAndToolReply, { agent: "codex", protocol: "anthropic", success: true });
+    expect(spoken.length).toBe(0);
+
+    // Process broadcast mode speaks text+tool text, but keeps pure tool turn silent
+    store.updateConfig({ toolCallTurnMode: "speak_text" });
+    await hooks.onResponse(pureToolReply, { agent: "codex", protocol: "anthropic", success: true });
+    expect(spoken.length).toBe(0);
+    await hooks.onResponse(textAndToolReply, { agent: "codex", protocol: "anthropic", success: true });
+    expect(spoken.length).toBe(1);
+    expect(spoken[0].text).toBe("我先帮你看一下代码。");
+
+    // Verify agy-watcher respects toolCallTurnMode too
+    store.setForegroundAgent("antigravity");
+    const logDir = join(brain, "conv-tool", ".system_generated", "logs");
+    mkdirSync(logDir, { recursive: true });
+    const logFile = join(logDir, "transcript.jsonl");
+    const baseTs = new Date(Date.now() - 60_000).toISOString();
+    writeFileSync(logFile, JSON.stringify({ step_index: 0, type: "USER_INPUT", status: "DONE", created_at: baseTs, content: "查文件" }) + "\n", "utf8");
+    const watcher = createAntigravityWatcher({
+      store,
+      engine: { speak: async (arg) => { spoken.push(arg); return { ok: true }; } },
+      pollMs: 50,
+    });
+    watcher.sync();
+    await new Promise((r) => setTimeout(r, 80));
+
+    const tsNow = new Date().toISOString();
+    appendFileSync(
+      logFile,
+      JSON.stringify({ step_index: 1, type: "PLANNER_RESPONSE", status: "DONE", created_at: tsNow, content: "正在读取日志。", tool_calls: [{ name: "read_file" }] }) + "\n",
+      "utf8"
+    );
+    await new Promise((r) => setTimeout(r, 150));
+    expect(spoken.length).toBe(2);
+    expect(spoken[1].agentId).toBe("antigravity");
+    expect(spoken[1].text).toBe("正在读取日志。");
+
+    store.updateConfig({ toolCallTurnMode: "skip" });
+    appendFileSync(
+      logFile,
+      JSON.stringify({ step_index: 2, type: "PLANNER_RESPONSE", status: "DONE", created_at: new Date().toISOString(), content: "安静模式下不该念。", tool_calls: [{ name: "read_file" }] }) + "\n",
+      "utf8"
+    );
+    await new Promise((r) => setTimeout(r, 150));
+    watcher.stop();
+    expect(spoken.length).toBe(2);
+  });
+
+  test("Fix 4: aborts stalled TTS response body promptly after headers arrive", async () => {
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch() {
+        const stream = new ReadableStream({
+          start(controller) {
+            controller.enqueue(new Uint8Array([0x01, 0x02, 0x03]));
+            // Intentionally keep body open without closing
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { "Content-Type": "audio/mpeg" },
+        });
+      },
+    });
+    try {
+      const ac = new AbortController();
+      const started = Date.now();
+      const timer = setTimeout(() => ac.abort(new Error("user_stop")), 120);
+      let caught = null;
+      try {
+        await synthesizeToFile({
+          type: "openai_compat",
+          apiBase: `http://127.0.0.1:${server.port}/v1`,
+          apiKey: "k",
+          model: "tts-1",
+          voice: "alloy",
+          format: "mp3",
+        }, "卡住测试", ac.signal);
+      } catch (err) {
+        caught = err;
+      } finally {
+        clearTimeout(timer);
+      }
+      const elapsed = Date.now() - started;
+      expect(caught).not.toBeNull();
+      expect(elapsed).toBeLessThan(1500);
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("Fix 5: stopped playback is marked aborted (not ok) and non-zero player exit is recorded as error", async () => {
+    const dir = makeTempDir();
+    const store = createVoiceStore({ dataDirectory: dir });
+    store.updateAgent("codex", { attached: true, speaking: true });
+
+    // 5a: Stopped mid-playback must return aborted and NOT add "ok" history
+    const tempFile = join(dir, "dummy.mp3");
+    writeFileSync(tempFile, Buffer.alloc(16, 1));
+    let signalPlaybackStarted;
+    const playbackStarted = new Promise((r) => { signalPlaybackStarted = r; });
+
+    const abortEngine = createVoiceEngine({
+      store,
+      synthesize: async () => tempFile,
+      playFile: async (_filePath, job) => {
+        signalPlaybackStarted();
+        await new Promise((resolve) => {
+          const t = setTimeout(resolve, 5000);
+          job.controller.signal.addEventListener("abort", () => {
+            clearTimeout(t);
+            resolve();
+          }, { once: true });
+        });
+      },
+    });
+
+    const p = abortEngine.speak({ agentId: "codex", text: "播放中被停止", source: "test", force: true });
+    await playbackStarted;
+    abortEngine.stop();
+    const abortRes = await p;
+    expect(abortRes.ok).toBe(false);
+    expect(abortRes.aborted).toBe(true);
+    expect(store.getHistory().length).toBe(0);
+
+    // 5b: Real playAudioFile failing with non-zero exit code records error history
+    const prevFfplay = process.env.MAGPIE_VOICE_FFPLAY;
+    const tempFile2 = join(dir, "dummy2.mp3");
+    writeFileSync(tempFile2, Buffer.alloc(16, 2));
+    // python.exe rejects "-nodisp" immediately with exit code 2
+    const failingExe = "C:\\Python314\\python.exe";
+    process.env.MAGPIE_VOICE_FFPLAY = failingExe;
+    try {
+      const failEngine = createVoiceEngine({
+        store,
+        synthesize: async () => tempFile2,
+      });
+      const failRes = await failEngine.speak({ agentId: "codex", text: "播放异常退出", source: "test", force: true });
+      expect(failRes.ok).toBe(false);
+      expect(failRes.aborted).toBe(false);
+      expect(store.getHistory().length).toBe(1);
+      expect(store.getHistory()[0].status).toBe("error");
+      expect(store.getHistory()[0].error).toContain("退出码");
+    } finally {
+      if (prevFfplay === undefined) delete process.env.MAGPIE_VOICE_FFPLAY;
+      else process.env.MAGPIE_VOICE_FFPLAY = prevFfplay;
+    }
+  });
+
+  test("Fix 6: restricts ballToken to ball/stop/replay endpoints and strips state from ball replay", async () => {
+    const dir = makeTempDir();
+    const store = createVoiceStore({ dataDirectory: dir });
+    store.updateAgent("codex", { attached: true, speaking: true });
+    store.updateConfig({
+      profiles: [
+        ...store.getConfig().profiles,
+        { id: "secret-p", name: "Secret", type: "openai_compat", apiBase: "https://example.com", apiKey: "sk-super-secret", model: "tts-1", voice: "alloy" },
+      ],
+    });
+    store.setLastReply("codex", "可重播文本", "gateway:responses");
+
+    const engine = {
+      stop: () => {},
+      getPlaybackStatus: () => ({ speaking: false, agentId: "", queued: 0 }),
+      speak: async () => ({ ok: true, profileId: "secret-p" }),
+    };
+    const srv = createVoiceServer({ store, engine, options: { panelPort: 0 } });
+    try {
+      const { port, uiToken, ballToken } = srv.info();
+      const base = `http://127.0.0.1:${port}`;
+      const ballHeaders = { Authorization: `Bearer ${ballToken}`, "Content-Type": "application/json" };
+      const uiHeaders = { Authorization: `Bearer ${uiToken}`, "Content-Type": "application/json" };
+
+      // Forbidden for ballToken
+      for (const [method, path, body] of [
+        ["GET", "/api/state"],
+        ["PUT", "/api/config", { enabled: false }],
+        ["POST", "/api/agents/codex", { speaking: false }],
+        ["POST", "/api/profiles/models", { profile: { type: "edge" } }],
+        ["POST", "/api/profiles/voices", { profile: { type: "edge" } }],
+        ["POST", "/api/test", { text: "hi" }],
+        ["POST", "/api/speak", { text: "hi" }],
+      ]) {
+        const res = await fetch(`${base}${path}`, {
+          method,
+          headers: ballHeaders,
+          ...(body ? { body: JSON.stringify(body) } : {}),
+        });
+        expect(res.status).toBe(403);
+      }
+
+      // Allowed for ballToken, without leaking full state or API keys
+      expect((await fetch(`${base}/api/ball/state`, { headers: ballHeaders })).status).toBe(200);
+      expect((await fetch(`${base}/api/stop`, { method: "POST", headers: ballHeaders })).status).toBe(200);
+      const ballReplay = await fetch(`${base}/api/replay`, {
+        method: "POST",
+        headers: ballHeaders,
+        body: JSON.stringify({ agentId: "codex" }),
+      });
+      expect(ballReplay.status).toBe(200);
+      const ballReplayText = await ballReplay.text();
+      expect(ballReplayText).not.toContain("sk-super-secret");
+      expect(JSON.parse(ballReplayText).state).toBeUndefined();
+
+      // uiToken still has full access including state in replay
+      expect((await fetch(`${base}/api/state`, { headers: uiHeaders })).status).toBe(200);
+      const uiReplay = await fetch(`${base}/api/replay`, {
+        method: "POST",
+        headers: uiHeaders,
+        body: JSON.stringify({ agentId: "codex" }),
+      });
+      expect(uiReplay.status).toBe(200);
+      expect(JSON.parse(await uiReplay.text()).state).toBeDefined();
+    } finally {
+      srv.close();
     }
   });
 });

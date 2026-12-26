@@ -255,29 +255,83 @@ export function extractAudioFromJson(data) {
   return null;
 }
 
-async function fetchWithTimeout(url, init, timeoutMs = 25_000, signal) {
+function makeAbortError(reason, fallback = "已取消") {
+  if (reason instanceof Error) return reason;
+  if (typeof reason === "string" && reason) return new Error(reason);
+  return new Error(fallback);
+}
+
+function raceAbort(promise, signal, onAbort) {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    try { onAbort?.(); } catch {}
+    return Promise.reject(makeAbortError(signal.reason));
+  }
+  return new Promise((resolve, reject) => {
+    const handleAbort = () => {
+      try { onAbort?.(); } catch {}
+      reject(makeAbortError(signal.reason));
+    };
+    signal.addEventListener("abort", handleAbort, { once: true });
+    Promise.resolve(promise).then(
+      (value) => {
+        signal.removeEventListener("abort", handleAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener("abort", handleAbort);
+        reject(err);
+      }
+    );
+  });
+}
+
+async function withTimeoutSignal(timeoutMs, externalSignal, fn) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(new Error("请求超时")), timeoutMs);
-  const onAbort = () => controller.abort(signal?.reason || new Error("已取消"));
-  if (signal) {
-    if (signal.aborted) {
+  const onAbort = () => controller.abort(externalSignal?.reason || new Error("已取消"));
+  if (externalSignal) {
+    if (externalSignal.aborted) {
       clearTimeout(timer);
-      throw new Error("已取消");
+      throw makeAbortError(externalSignal.reason);
     }
-    signal.addEventListener("abort", onAbort, { once: true });
+    externalSignal.addEventListener("abort", onAbort, { once: true });
   }
   try {
-    return await fetch(url, { ...init, signal: controller.signal });
+    return await fn(controller.signal);
   } finally {
     clearTimeout(timer);
-    if (signal) signal.removeEventListener("abort", onAbort);
+    if (externalSignal) externalSignal.removeEventListener("abort", onAbort);
   }
+}
+
+function cancelResponseBody(res) {
+  try { res?.body?.cancel?.().catch(() => {}); } catch {}
+}
+
+function readResponseText(res, signal) {
+  return raceAbort(res.text(), signal, () => cancelResponseBody(res));
+}
+
+function readResponseJson(res, signal) {
+  return raceAbort(res.json(), signal, () => cancelResponseBody(res));
+}
+
+function readResponseArrayBuffer(res, signal) {
+  return raceAbort(res.arrayBuffer(), signal, () => cancelResponseBody(res));
+}
+
+async function fetchJsonOrBinaryWithTimeout(url, init, timeoutMs, externalSignal, handler) {
+  return withTimeoutSignal(timeoutMs, externalSignal, async (combinedSignal) => {
+    const res = await raceAbort(fetch(url, { ...init, signal: combinedSignal }), combinedSignal);
+    return handler(res, combinedSignal);
+  });
 }
 
 async function extractAudioFromResponse(res, fallbackFormat, signal, label) {
   const ct = String(res.headers.get("content-type") || "").toLowerCase();
   if (ct.includes("application/json")) {
-    const data = await res.json();
+    const data = await readResponseJson(res, signal);
     const extracted = extractAudioFromJson(data);
     if (!extracted) {
       throw new Error(`${label} 返回的 JSON 中未找到音频数据（请确认所选模型支持音频输出）`);
@@ -286,14 +340,18 @@ async function extractAudioFromResponse(res, fallbackFormat, signal, label) {
       return { buffer: extracted.buffer, ext: extFromFormat(extracted.format || fallbackFormat) };
     }
     if (extracted.url) {
-      const aRes = await fetchWithTimeout(extracted.url, { method: "GET" }, 25_000, signal);
-      if (!aRes.ok) throw new Error(`下载音频 URL 失败 HTTP ${aRes.status}`);
-      const buf = Buffer.from(await aRes.arrayBuffer());
-      if (buf.length < 64) throw new Error(`${label} 音频链接返回空数据`);
-      return { buffer: buf, ext: extFromFormat(extracted.format || fallbackFormat) };
+      return fetchJsonOrBinaryWithTimeout(extracted.url, { method: "GET" }, 25_000, signal, async (aRes, aSignal) => {
+        if (!aRes.ok) {
+          cancelResponseBody(aRes);
+          throw new Error(`下载音频 URL 失败 HTTP ${aRes.status}`);
+        }
+        const buf = Buffer.from(await readResponseArrayBuffer(aRes, aSignal));
+        if (buf.length < 64) throw new Error(`${label} 音频链接返回空数据`);
+        return { buffer: buf, ext: extFromFormat(extracted.format || fallbackFormat) };
+      });
     }
   }
-  const buf = Buffer.from(await res.arrayBuffer());
+  const buf = Buffer.from(await readResponseArrayBuffer(res, signal));
   if (buf.length < 128) throw new Error(`${label} 返回了空音频`);
   return { buffer: buf, ext: extFromFormat(fallbackFormat) };
 }
@@ -319,16 +377,17 @@ async function synthesizeFish(profile, text, signal) {
     model,
     ...(isObject(profile.extraHeaders) ? profile.extraHeaders : {}),
   };
-  const res = await fetchWithTimeout(url, {
+  return fetchJsonOrBinaryWithTimeout(url, {
     method: "POST",
     headers,
     body: JSON.stringify(body),
-  }, 25_000, signal);
-  if (!res.ok) {
-    const errText = (await res.text().catch(() => "")).slice(0, 220);
-    throw new Error(`Fish Audio HTTP ${res.status}: ${errText || res.statusText}`);
-  }
-  return extractAudioFromResponse(res, format, signal, "Fish Audio");
+  }, 25_000, signal, async (res, combinedSignal) => {
+    if (!res.ok) {
+      const errText = (await readResponseText(res, combinedSignal).catch(() => "")).slice(0, 220);
+      throw new Error(`Fish Audio HTTP ${res.status}: ${errText || res.statusText}`);
+    }
+    return extractAudioFromResponse(res, format, combinedSignal, "Fish Audio");
+  });
 }
 
 async function synthesizeOpenAiCompat(profile, text, signal) {
@@ -349,16 +408,17 @@ async function synthesizeOpenAiCompat(profile, text, signal) {
     ...(profile.speed ? { speed: Number(profile.speed) } : {}),
     ...(isObject(profile.extraBody) ? profile.extraBody : {}),
   };
-  const res = await fetchWithTimeout(url, {
+  return fetchJsonOrBinaryWithTimeout(url, {
     method: "POST",
     headers,
     body: JSON.stringify(body),
-  }, 25_000, signal);
-  if (!res.ok) {
-    const errText = (await res.text().catch(() => "")).slice(0, 220);
-    throw new Error(`OpenAI TTS HTTP ${res.status}: ${errText || res.statusText}`);
-  }
-  return extractAudioFromResponse(res, format, signal, "OpenAI TTS");
+  }, 25_000, signal, async (res, combinedSignal) => {
+    if (!res.ok) {
+      const errText = (await readResponseText(res, combinedSignal).catch(() => "")).slice(0, 220);
+      throw new Error(`OpenAI TTS HTTP ${res.status}: ${errText || res.statusText}`);
+    }
+    return extractAudioFromResponse(res, format, combinedSignal, "OpenAI TTS");
+  });
 }
 
 async function synthesizeOpenAiChat(profile, text, signal) {
@@ -400,16 +460,17 @@ async function synthesizeOpenAiChat(profile, text, signal) {
     ...(isObject(profile.extraBody) ? profile.extraBody : {}),
   };
 
-  const res = await fetchWithTimeout(url, {
+  return fetchJsonOrBinaryWithTimeout(url, {
     method: "POST",
     headers,
     body: JSON.stringify(body),
-  }, 30_000, signal);
-  if (!res.ok) {
-    const errText = (await res.text().catch(() => "")).slice(0, 220);
-    throw new Error(`Chat Completions TTS HTTP ${res.status}: ${errText || res.statusText}`);
-  }
-  return extractAudioFromResponse(res, format, signal, "Chat Completions");
+  }, 30_000, signal, async (res, combinedSignal) => {
+    if (!res.ok) {
+      const errText = (await readResponseText(res, combinedSignal).catch(() => "")).slice(0, 220);
+      throw new Error(`Chat Completions TTS HTTP ${res.status}: ${errText || res.statusText}`);
+    }
+    return extractAudioFromResponse(res, format, combinedSignal, "Chat Completions");
+  });
 }
 
 async function synthesizeOpenAiResponses(profile, text, signal) {
@@ -433,16 +494,17 @@ async function synthesizeOpenAiResponses(profile, text, signal) {
     input: text,
     ...(isObject(profile.extraBody) ? profile.extraBody : {}),
   };
-  const res = await fetchWithTimeout(url, {
+  return fetchJsonOrBinaryWithTimeout(url, {
     method: "POST",
     headers,
     body: JSON.stringify(body),
-  }, 30_000, signal);
-  if (!res.ok) {
-    const errText = (await res.text().catch(() => "")).slice(0, 220);
-    throw new Error(`Responses TTS HTTP ${res.status}: ${errText || res.statusText}`);
-  }
-  return extractAudioFromResponse(res, format, signal, "OpenAI Responses");
+  }, 30_000, signal, async (res, combinedSignal) => {
+    if (!res.ok) {
+      const errText = (await readResponseText(res, combinedSignal).catch(() => "")).slice(0, 220);
+      throw new Error(`Responses TTS HTTP ${res.status}: ${errText || res.statusText}`);
+    }
+    return extractAudioFromResponse(res, format, combinedSignal, "OpenAI Responses");
+  });
 }
 
 async function synthesizeAnthropicMessages(profile, text, signal) {
@@ -464,16 +526,17 @@ async function synthesizeAnthropicMessages(profile, text, signal) {
     ...(profile.voice || format ? { audio: { format, ...(profile.voice ? { voice: profile.voice } : {}) } } : {}),
     ...(isObject(profile.extraBody) ? profile.extraBody : {}),
   };
-  const res = await fetchWithTimeout(url, {
+  return fetchJsonOrBinaryWithTimeout(url, {
     method: "POST",
     headers,
     body: JSON.stringify(body),
-  }, 30_000, signal);
-  if (!res.ok) {
-    const errText = (await res.text().catch(() => "")).slice(0, 220);
-    throw new Error(`Anthropic Messages HTTP ${res.status}: ${errText || res.statusText}`);
-  }
-  return extractAudioFromResponse(res, format, signal, "Anthropic Messages");
+  }, 30_000, signal, async (res, combinedSignal) => {
+    if (!res.ok) {
+      const errText = (await readResponseText(res, combinedSignal).catch(() => "")).slice(0, 220);
+      throw new Error(`Anthropic Messages HTTP ${res.status}: ${errText || res.statusText}`);
+    }
+    return extractAudioFromResponse(res, format, combinedSignal, "Anthropic Messages");
+  });
 }
 
 async function synthesizeCustomHttp(profile, text, signal) {
@@ -503,29 +566,34 @@ async function synthesizeCustomHttp(profile, text, signal) {
     );
     init.body = JSON.stringify(payload);
   }
-  const res = await fetchWithTimeout(resolvedUrl, init, 25_000, signal);
-  if (!res.ok) {
-    const errText = (await res.text().catch(() => "")).slice(0, 220);
-    throw new Error(`自定义 TTS HTTP ${res.status}: ${errText || res.statusText}`);
-  }
-  const responseType = profile.responseType || "binary";
-  let buf;
-  if (responseType === "binary") {
-    buf = Buffer.from(await res.arrayBuffer());
-  } else {
-    const data = await res.json();
+  const buf = await fetchJsonOrBinaryWithTimeout(resolvedUrl, init, 25_000, signal, async (res, combinedSignal) => {
+    if (!res.ok) {
+      const errText = (await readResponseText(res, combinedSignal).catch(() => "")).slice(0, 220);
+      throw new Error(`自定义 TTS HTTP ${res.status}: ${errText || res.statusText}`);
+    }
+    const responseType = profile.responseType || "binary";
+    if (responseType === "binary") {
+      return Buffer.from(await readResponseArrayBuffer(res, combinedSignal));
+    }
+    const data = await readResponseJson(res, combinedSignal);
     const fieldVal = getByDotPath(data, profile.responseField || "audio");
     if (typeof fieldVal !== "string" || !fieldVal) {
       throw new Error(`自定义 TTS 响应中未找到字段 ${profile.responseField || "audio"}`);
     }
     if (responseType === "json_base64") {
-      buf = decodeBase64Audio(fieldVal);
-    } else if (responseType === "json_url") {
-      const audioRes = await fetchWithTimeout(fieldVal, { method: "GET" }, 25_000, signal);
-      if (!audioRes.ok) throw new Error(`拉取音频 URL 失败 HTTP ${audioRes.status}`);
-      buf = Buffer.from(await audioRes.arrayBuffer());
+      return decodeBase64Audio(fieldVal);
     }
-  }
+    if (responseType === "json_url") {
+      return fetchJsonOrBinaryWithTimeout(fieldVal, { method: "GET" }, 25_000, combinedSignal, async (audioRes, aSignal) => {
+        if (!audioRes.ok) {
+          cancelResponseBody(audioRes);
+          throw new Error(`拉取音频 URL 失败 HTTP ${audioRes.status}`);
+        }
+        return Buffer.from(await readResponseArrayBuffer(audioRes, aSignal));
+      });
+    }
+    return null;
+  });
   if (!buf || buf.length < 128) throw new Error("自定义 TTS 返回了空音频");
   return { buffer: buf, ext: extFromFormat(format) };
 }
@@ -706,12 +774,13 @@ export async function fetchModelsForProfile(profile) {
     ...(isObject(profile.headers) ? interpolateTemplate(profile.headers, { api_key: apiKey }) : {}),
   };
 
-  const res = await fetchWithTimeout(url, { method: "GET", headers }, 15_000);
-  if (!res.ok) {
-    const errText = (await res.text().catch(() => "")).slice(0, 180);
-    throw new Error(`拉取模型列表失败 HTTP ${res.status} (${url}): ${errText || res.statusText}`);
-  }
-  const data = await res.json();
+  const data = await fetchJsonOrBinaryWithTimeout(url, { method: "GET", headers }, 15_000, undefined, async (res, combinedSignal) => {
+    if (!res.ok) {
+      const errText = (await readResponseText(res, combinedSignal).catch(() => "")).slice(0, 180);
+      throw new Error(`拉取模型列表失败 HTTP ${res.status} (${url}): ${errText || res.statusText}`);
+    }
+    return readResponseJson(res, combinedSignal);
+  });
   const list = Array.isArray(data?.data) ? data.data
     : Array.isArray(data?.models) ? data.models
     : Array.isArray(data) ? data
@@ -801,9 +870,14 @@ export async function fetchVoicesForProfile(profile) {
     // 1. User's own / cloned voices
     if (apiKey) {
       try {
-        const selfRes = await fetchWithTimeout(`${origin}/model?self=true&page_size=50`, { method: "GET", headers }, 12_000);
-        if (selfRes.ok) {
-          const selfJson = await selfRes.json();
+        const selfJson = await fetchJsonOrBinaryWithTimeout(`${origin}/model?self=true&page_size=50`, { method: "GET", headers }, 12_000, undefined, async (selfRes, combinedSignal) => {
+          if (!selfRes.ok) {
+            cancelResponseBody(selfRes);
+            return null;
+          }
+          return readResponseJson(selfRes, combinedSignal);
+        });
+        if (selfJson) {
           const items = Array.isArray(selfJson?.items) ? selfJson.items : Array.isArray(selfJson) ? selfJson : [];
           for (const it of items) {
             const id = it?._id || it?.id;
@@ -817,9 +891,14 @@ export async function fetchVoicesForProfile(profile) {
 
     // 2. Popular public voices
     try {
-      const pubRes = await fetchWithTimeout(`${origin}/model?page_size=25&sort_by=task_count`, { method: "GET", headers }, 12_000);
-      if (pubRes.ok) {
-        const pubJson = await pubRes.json();
+      const pubJson = await fetchJsonOrBinaryWithTimeout(`${origin}/model?page_size=25&sort_by=task_count`, { method: "GET", headers }, 12_000, undefined, async (pubRes, combinedSignal) => {
+        if (!pubRes.ok) {
+          cancelResponseBody(pubRes);
+          return null;
+        }
+        return readResponseJson(pubRes, combinedSignal);
+      });
+      if (pubJson) {
         const items = Array.isArray(pubJson?.items) ? pubJson.items : Array.isArray(pubJson) ? pubJson : [];
         for (const it of items) {
           const id = it?._id || it?.id;
@@ -857,9 +936,14 @@ export async function fetchVoicesForProfile(profile) {
     for (const p of candidatePaths) {
       const target = `${prefix}${p}`;
       try {
-        const res = await fetchWithTimeout(target, { method: "GET", headers }, 8_000);
-        if (!res.ok) continue;
-        const data = await res.json();
+        const data = await fetchJsonOrBinaryWithTimeout(target, { method: "GET", headers }, 8_000, undefined, async (res, combinedSignal) => {
+          if (!res.ok) {
+            cancelResponseBody(res);
+            return null;
+          }
+          return readResponseJson(res, combinedSignal);
+        });
+        if (!data) continue;
         const items = Array.isArray(data?.result) ? data.result
           : Array.isArray(data?.voices) ? data.voices
           : Array.isArray(data?.data) ? data.data
@@ -958,7 +1042,7 @@ export async function synthesizeToFile(profile, text, signal) {
   return filePath;
 }
 
-export function createVoiceEngine({ store, onStateChange } = {}) {
+export function createVoiceEngine({ store, onStateChange, synthesize = synthesizeToFile, playFile } = {}) {
   let activeJob = null; // { id, agentId, controller, playerProcess, filePath }
   let queue = [];
   let processing = false;
@@ -1018,6 +1102,13 @@ export function createVoiceEngine({ store, onStateChange } = {}) {
   async function playAudioFile(filePath, job) {
     const ffplay = findFfplayExecutable();
     await new Promise((resolve, reject) => {
+      let settled = false;
+      const done = (fn, arg) => {
+        if (settled) return;
+        settled = true;
+        job.controller.signal.removeEventListener("abort", onAbort);
+        fn(arg);
+      };
       const child = spawn(ffplay, ["-nodisp", "-autoexit", "-loglevel", "quiet", filePath], {
         windowsHide: true,
         stdio: "ignore",
@@ -1025,24 +1116,26 @@ export function createVoiceEngine({ store, onStateChange } = {}) {
       job.playerProcess = child;
       const onAbort = () => {
         try { child.kill(); } catch {}
-        resolve();
+        done(resolve);
       };
       if (job.controller.signal.aborted) return onAbort();
       job.controller.signal.addEventListener("abort", onAbort, { once: true });
 
       child.on("error", async () => {
+        if (settled) return;
         job.controller.signal.removeEventListener("abort", onAbort);
-        if (job.controller.signal.aborted) return resolve();
+        if (job.controller.signal.aborted) return done(resolve);
         try {
           await playWithPowerShell(filePath, job);
-          resolve();
+          done(resolve);
         } catch (err) {
-          reject(err);
+          done(reject, err);
         }
       });
-      child.on("close", () => {
-        job.controller.signal.removeEventListener("abort", onAbort);
-        resolve();
+      child.on("close", (code, sig) => {
+        if (job.controller.signal.aborted) return done(resolve);
+        if (code === 0) return done(resolve);
+        done(reject, new Error(`ffplay 播放失败，退出码 ${code ?? sig ?? "unknown"}`));
       });
     });
   }
@@ -1062,6 +1155,13 @@ export function createVoiceEngine({ store, onStateChange } = {}) {
     ].join("; ");
 
     await new Promise((resolve, reject) => {
+      let settled = false;
+      const done = (fn, arg) => {
+        if (settled) return;
+        settled = true;
+        job.controller.signal.removeEventListener("abort", onAbort);
+        fn(arg);
+      };
       const child = spawn("powershell.exe", ["-NoProfile", "-WindowStyle", "Hidden", "-Command", ps], {
         windowsHide: true,
         stdio: "ignore",
@@ -1069,20 +1169,20 @@ export function createVoiceEngine({ store, onStateChange } = {}) {
       job.playerProcess = child;
       const onAbort = () => {
         try { child.kill(); } catch {}
-        resolve();
+        done(resolve);
       };
       if (job.controller.signal.aborted) return onAbort();
       job.controller.signal.addEventListener("abort", onAbort, { once: true });
-      child.on("error", (err) => {
-        job.controller.signal.removeEventListener("abort", onAbort);
-        reject(err);
-      });
-      child.on("close", () => {
-        job.controller.signal.removeEventListener("abort", onAbort);
-        resolve();
+      child.on("error", (err) => done(reject, err));
+      child.on("close", (code, sig) => {
+        if (job.controller.signal.aborted) return done(resolve);
+        if (code === 0) return done(resolve);
+        done(reject, new Error(`PowerShell 播放失败，退出码 ${code ?? sig ?? "unknown"}`));
       });
     });
   }
+
+  const playFileFn = playFile || playAudioFile;
 
   async function runOne(task) {
     const controller = new AbortController();
@@ -1115,21 +1215,27 @@ export function createVoiceEngine({ store, onStateChange } = {}) {
     let fallbackReason = "";
     try {
       try {
-        job.filePath = await synthesizeToFile(primary, task.text, controller.signal);
+        job.filePath = await synthesize(primary, task.text, controller.signal);
       } catch (primaryErr) {
         if (controller.signal.aborted) throw primaryErr;
         const fallback = store.resolveFallbackProfile();
         if (fallback && fallback.id !== primary.id) {
           fallbackReason = primaryErr?.message || String(primaryErr);
           usedProfile = fallback;
-          job.filePath = await synthesizeToFile(fallback, task.text, controller.signal);
+          job.filePath = await synthesize(fallback, task.text, controller.signal);
         } else {
           throw primaryErr;
         }
       }
 
-      if (!controller.signal.aborted && job.filePath) {
-        await playAudioFile(job.filePath, job);
+      if (controller.signal.aborted || !job.filePath) {
+        return { ok: false, aborted: controller.signal.aborted };
+      }
+
+      await playFileFn(job.filePath, job);
+
+      if (controller.signal.aborted) {
+        return { ok: false, aborted: true };
       }
 
       store.addHistory({

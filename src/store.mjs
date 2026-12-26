@@ -117,6 +117,7 @@ export function createDefaultConfig() {
     announceAgentPrefix: false,
     stopOnNewMessage: "same_agent", // "same_agent" | "all" | "off"
     interruptPrevious: true,
+    toolCallTurnMode: "skip", // "skip" | "speak_text"
     skipToolOnlyTurns: true,
     skipAuxiliaryRequests: true,
     stripCodeBlocks: true,
@@ -334,6 +335,14 @@ export function mergeWithDefaults(raw) {
     stopOnNewMessage = "same_agent";
   }
 
+  const validToolTurnModes = ["skip", "speak_text"];
+  let toolCallTurnMode = def.toolCallTurnMode;
+  if (validToolTurnModes.includes(raw.toolCallTurnMode)) {
+    toolCallTurnMode = raw.toolCallTurnMode;
+  } else if (raw.skipToolOnlyTurns !== undefined) {
+    toolCallTurnMode = Boolean(raw.skipToolOnlyTurns) ? "skip" : "speak_text";
+  }
+
   return {
     version: 1,
     enabled: raw.enabled !== undefined ? Boolean(raw.enabled) : def.enabled,
@@ -344,7 +353,8 @@ export function mergeWithDefaults(raw) {
     announceAgentPrefix: raw.announceAgentPrefix !== undefined ? Boolean(raw.announceAgentPrefix) : def.announceAgentPrefix,
     stopOnNewMessage,
     interruptPrevious: raw.interruptPrevious !== undefined ? Boolean(raw.interruptPrevious) : def.interruptPrevious,
-    skipToolOnlyTurns: raw.skipToolOnlyTurns !== undefined ? Boolean(raw.skipToolOnlyTurns) : def.skipToolOnlyTurns,
+    toolCallTurnMode,
+    skipToolOnlyTurns: toolCallTurnMode === "skip",
     skipAuxiliaryRequests: raw.skipAuxiliaryRequests !== undefined ? Boolean(raw.skipAuxiliaryRequests) : def.skipAuxiliaryRequests,
     stripCodeBlocks: raw.stripCodeBlocks !== undefined ? Boolean(raw.stripCodeBlocks) : def.stripCodeBlocks,
     stripUrls: raw.stripUrls !== undefined ? Boolean(raw.stripUrls) : def.stripUrls,
@@ -399,7 +409,11 @@ export function createVoiceStore({ dataDirectory, onChange } = {}) {
   }
 
   function updateConfig(patch) {
-    const merged = mergeWithDefaults({ ...config, ...patch });
+    const nextRaw = { ...config, ...patch };
+    if (patch && typeof patch === "object" && "skipToolOnlyTurns" in patch && !("toolCallTurnMode" in patch)) {
+      nextRaw.toolCallTurnMode = Boolean(patch.skipToolOnlyTurns) ? "skip" : "speak_text";
+    }
+    const merged = mergeWithDefaults(nextRaw);
     saveDisk(merged);
     config = merged;
     onChange?.(config);

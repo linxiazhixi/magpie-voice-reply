@@ -207,9 +207,45 @@ export function createVoiceServer({
       return Response.json(buildBallState(), { headers });
     }
 
-    // Dashboard & control endpoints (UI token required)
+    // Dashboard & ball-safe shared controls (ballToken allowed only on /api/ball/*, /api/stop, /api/replay)
+    if (url.pathname === "/api/stop" && request.method === "POST") {
+      if (!hasAnyValidToken(request)) return new Response("Forbidden", { status: 403, headers });
+      engine.stop();
+      return Response.json({ ok: true, playback: engine.getPlaybackStatus() }, { headers });
+    }
+
+    if (url.pathname === "/api/replay" && request.method === "POST") {
+      if (!hasAnyValidToken(request)) return new Response("Forbidden", { status: 403, headers });
+      const body = await request.json().catch(() => ({}));
+      const agentId = normalizeAgentId(body.agentId || body.agent || "");
+      const last = agentId ? store.getLastReply(agentId) : null;
+      if (!last || !last.text) {
+        return Response.json({ ok: false, error: "该窗口暂无可重播的回复记录" }, { status: 404, headers });
+      }
+      if (body.async === true) {
+        engine.speak({
+          agentId,
+          text: last.text,
+          source: "replay",
+          force: true,
+        }).catch(() => {});
+        return Response.json({ ok: true, queued: true, preview: last.text.slice(0, 60) }, { headers });
+      }
+      const result = await engine.speak({
+        agentId,
+        text: last.text,
+        source: "replay",
+        force: true,
+      });
+      if (hasValidToken(request, uiToken)) {
+        return Response.json({ ...result, state: buildFullState() }, { headers });
+      }
+      return Response.json({ ...result }, { headers });
+    }
+
+    // Dashboard & control endpoints (UI token strictly required)
     if (url.pathname.startsWith("/api/")) {
-      if (!hasAnyValidToken(request)) {
+      if (!hasValidToken(request, uiToken)) {
         return new Response("Forbidden", {
           status: 403,
           headers: { ...headers, "X-Magpie-Session-Expired": "1" },
@@ -221,7 +257,6 @@ export function createVoiceServer({
       }
 
       if (url.pathname === "/api/config" && request.method === "PUT") {
-        if (!hasValidToken(request, uiToken)) return new Response("Forbidden", { status: 403, headers });
         const body = await request.json().catch(() => null);
         if (!body || typeof body !== "object") {
           return Response.json({ error: "无效的配置 JSON" }, { status: 400, headers });
@@ -257,7 +292,6 @@ export function createVoiceServer({
       }
 
       if (url.pathname === "/api/profiles/models" && request.method === "POST") {
-        if (!hasValidToken(request, uiToken)) return new Response("Forbidden", { status: 403, headers });
         const body = await request.json().catch(() => ({}));
         try {
           const result = await fetchModelsForProfile(body.profile || body);
@@ -268,7 +302,6 @@ export function createVoiceServer({
       }
 
       if (url.pathname === "/api/profiles/voices" && request.method === "POST") {
-        if (!hasValidToken(request, uiToken)) return new Response("Forbidden", { status: 403, headers });
         const body = await request.json().catch(() => ({}));
         try {
           const result = await fetchVoicesForProfile(body.profile || body);
@@ -276,36 +309,6 @@ export function createVoiceServer({
         } catch (err) {
           return Response.json({ ok: false, error: err?.message || String(err) }, { status: 400, headers });
         }
-      }
-
-      if (url.pathname === "/api/stop" && request.method === "POST") {
-        engine.stop();
-        return Response.json({ ok: true, playback: engine.getPlaybackStatus() }, { headers });
-      }
-
-      if (url.pathname === "/api/replay" && request.method === "POST") {
-        const body = await request.json().catch(() => ({}));
-        const agentId = normalizeAgentId(body.agentId || body.agent || "");
-        const last = agentId ? store.getLastReply(agentId) : null;
-        if (!last || !last.text) {
-          return Response.json({ ok: false, error: "该窗口暂无可重播的回复记录" }, { status: 404, headers });
-        }
-        if (body.async === true) {
-          engine.speak({
-            agentId,
-            text: last.text,
-            source: "replay",
-            force: true,
-          }).catch(() => {});
-          return Response.json({ ok: true, queued: true, preview: last.text.slice(0, 60) }, { headers });
-        }
-        const result = await engine.speak({
-          agentId,
-          text: last.text,
-          source: "replay",
-          force: true,
-        });
-        return Response.json({ ...result, state: buildFullState() }, { headers });
       }
 
       if (url.pathname === "/api/test" && request.method === "POST") {

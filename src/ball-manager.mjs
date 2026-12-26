@@ -55,10 +55,13 @@ export function createBallManager({ store, getServerInfo } = {}) {
       const proc = spawn(exe, [
         SCRIPT_PATH,
         "--url", `http://127.0.0.1:${info.port}`,
-        "--token", info.ballToken,
       ], {
         windowsHide: true,
         stdio: "ignore",
+        env: {
+          ...process.env,
+          MAGPIE_VOICE_BALL_TOKEN: info.ballToken,
+        },
       });
       child = proc;
       lastError = "";

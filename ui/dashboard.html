@@ -526,9 +526,15 @@
             <option value="off">不停止（继续朗读完上一条）</option>
           </select>
         </div>
+        <div class="field">
+          <label for="sel-tool-turn-mode">包含工具调用的回复处理</label>
+          <select id="sel-tool-turn-mode">
+            <option value="skip">安静模式：仅朗读最终回复（跳过含工具调用的中间轮次，推荐）</option>
+            <option value="speak_text">过程播报：也朗读工具调用时附带的文字（无文字的纯工具调用仍跳过）</option>
+          </select>
+        </div>
         <label class="switch"><input type="checkbox" id="chk-announce-prefix"><span>排队模式下播报前加 Agent 名称（如「Codex 说：…」）</span></label>
         <label class="switch"><input type="checkbox" id="chk-skip-aux"><span>自动过滤后台辅助请求（标题/分支生成、输入框预测、压缩摘要等）</span></label>
-        <label class="switch"><input type="checkbox" id="chk-skip-tools"><span>跳过纯工具调用轮次（仅读面向人的文字）</span></label>
         <label class="switch"><input type="checkbox" id="chk-strip-code"><span>自动忽略代码块与 Markdown 表格分隔符</span></label>
         <label class="switch"><input type="checkbox" id="chk-strip-urls"><span>自动忽略 URL 链接与本地文件路径</span></label>
         <div class="num-row">
@@ -1251,7 +1257,7 @@
     $("sel-stop-on-new-msg").value = ["same_agent", "all", "off"].includes(cfg.stopOnNewMessage) ? cfg.stopOnNewMessage : "same_agent";
     $("chk-announce-prefix").checked = Boolean(cfg.announceAgentPrefix);
     $("chk-skip-aux").checked = cfg.skipAuxiliaryRequests !== false;
-    $("chk-skip-tools").checked = Boolean(cfg.skipToolOnlyTurns);
+    $("sel-tool-turn-mode").value = cfg.toolCallTurnMode === "speak_text" ? "speak_text" : "skip";
     $("chk-strip-code").checked = Boolean(cfg.stripCodeBlocks);
     $("chk-strip-urls").checked = Boolean(cfg.stripUrls);
     $("num-max-chars").value = cfg.maxChars ?? 240;
@@ -1560,7 +1566,8 @@
           stopOnNewMessage: $("sel-stop-on-new-msg").value,
           skipAuxiliaryRequests: $("chk-skip-aux").checked,
           interruptPrevious: $("sel-interrupt-prev").value === "interrupt",
-          skipToolOnlyTurns: $("chk-skip-tools").checked,
+          toolCallTurnMode: $("sel-tool-turn-mode").value,
+          skipToolOnlyTurns: $("sel-tool-turn-mode").value === "skip",
           stripCodeBlocks: $("chk-strip-code").checked,
           stripUrls: $("chk-strip-urls").checked,
           maxChars: Number($("num-max-chars").value) || 240,
@@ -1591,7 +1598,8 @@
   $("sel-multi-mode").addEventListener("change", () => saveBehavior(false));
   $("sel-interrupt-prev").addEventListener("change", () => saveBehavior(false));
   $("sel-stop-on-new-msg").addEventListener("change", () => saveBehavior(false));
-  for (const id of ["chk-ball-enabled", "chk-announce-prefix", "chk-skip-aux", "chk-skip-tools", "chk-strip-code", "chk-strip-urls"]) {
+  $("sel-tool-turn-mode").addEventListener("change", () => saveBehavior(false));
+  for (const id of ["chk-ball-enabled", "chk-announce-prefix", "chk-skip-aux", "chk-strip-code", "chk-strip-urls"]) {
     $(id).addEventListener("change", () => saveBehavior(false));
   }
   for (const id of ["num-ball-size", "num-ball-mr", "num-ball-mb", "num-max-chars"]) {
