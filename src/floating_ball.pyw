@@ -64,9 +64,24 @@ NON_MAIN_WINDOW_CLASSES = {
     "traynotifywnd",
 }
 
-CHAT_INPUT_KEYWORDS = (
-    "input", "message", "prompt", "chat", "ask", "composer", "editor",
-    "输入", "提示", "消息", "描述", "提问", "发送", "命令", "任务",
+CHAT_NAME_KEYWORDS = (
+    "message", "prompt", "chat", "ask", "composer", "reply", "codex", "claude",
+    "输入", "提示", "消息", "描述", "提问", "发送", "命令", "任务", "对话",
+    "一起工作", "聊聊", "发消息",
+)
+CHAT_CLASS_KEYWORDS = (
+    "prosemirror", "composer", "chat-input", "chat_input", "chatinput",
+    "message-input", "message_input", "prompt-input", "prompt_input", "chat-editor",
+)
+NON_CHAT_INPUT_KEYWORDS = (
+    "search", "filter", "find", "query", "lookup",
+    "搜索", "查找", "筛选", "过滤",
+    "插件", "plugin", "market", "extension", "skill", "mcp",
+    "setting", "设置", "config", "配置",
+    "api key", "apikey", "token", "secret", "password", "密码", "密钥",
+    "url", "endpoint", "proxy", "代理", "address", "地址",
+    "email", "邮箱", "phone", "手机", "username", "用户名", "login", "登录",
+    "rename", "重命名", "title", "标题", "branch", "分支", "model", "模型", "voice", "音色",
 )
 
 try:
@@ -158,45 +173,70 @@ def rect_point_distance(rect, px, py):
 
 
 def pick_chat_input_rect(candidates, win_rect, dpi_scale=1.0):
-    """Select the primary chat composer input box from UIA Edit/ComboBox candidates."""
+    """Select the primary chat composer input box from UIA Edit/ComboBox candidates.
+
+    Strictly rejects search bars, plugin marketplace / settings inputs, left-sidebar
+    filters, top-area controls, and offscreen elements so the floating ball only
+    appears on genuine chat/conversation pages.
+    """
     if not candidates or not win_rect:
         return None
     wl, wt, wr, wb = win_rect
     scale = max(1.0, float(dpi_scale or 1.0))
-    win_w = max(1.0, (wr - wl) / scale)
-    win_h = max(1.0, (wb - wt) / scale)
+    win_w = max(1.0, float(wr - wl))
+    win_h = max(1.0, float(wb - wt))
 
     best_score = -1e9
     best_rect = None
-    for ct, name, r in candidates:
+    for cand in candidates:
+        if len(cand) >= 7:
+            ct, name, automation_id, class_name, help_text, offscreen, r = cand[:7]
+        else:
+            ct, name, r = cand[:3]
+            automation_id, class_name, help_text, offscreen = "", "", "", 0
+
+        if offscreen:
+            continue
         l, t, right, b = r
         # Must sit visibly inside the target window
         if right <= wl + 8 or l >= wr - 8 or b <= wt + 8 or t >= wb - 8:
             continue
         lw = (right - l) / scale
         lh = (b - t) / scale
-        if lw < 160 or lh < 14 or lh > 460:
-            continue
-        # Ignore narrow top-bar search/address boxes
-        rel_top = (t - wt) / scale
-        if lh < 28 and rel_top < 72 and lw < win_w * 0.45:
+        if lw < 200 or lh < 18 or lh > 460:
             continue
 
-        low_name = (name or "").lower()
-        name_hit = any(k in low_name for k in CHAT_INPUT_KEYWORDS)
-        # ComboBox (50003) is accepted only if it looks like a wide chat composer or matches input keywords
-        if ct == 50003 and not name_hit and lw < 260:
+        cy_ratio = (((t + b) * 0.5) - wt) / win_h
+        right_ratio = (right - wl) / win_w
+        # Reject top-area search/header boxes (e.g. plugin market search) and left-sidebar filters
+        if cy_ratio < 0.36 or right_ratio < 0.32:
             continue
 
-        cy_ratio = (((t + b) * 0.5) - wt) / max(1.0, (wb - wt))
+        meta_text = f"{name or ''} {automation_id or ''} {class_name or ''} {help_text or ''}".lower()
+        if any(k in meta_text for k in NON_CHAT_INPUT_KEYWORDS):
+            continue
+
+        name_text = f"{name or ''} {help_text or ''}".lower()
+        class_text = f"{class_name or ''} {automation_id or ''}".lower()
+        name_hit = any(k in name_text for k in CHAT_NAME_KEYWORDS)
+        class_hit = any(k in class_text for k in CHAT_CLASS_KEYWORDS)
+        bottom_wide_edit = (ct == 50004 and lw >= 300 and cy_ratio >= 0.72)
+
+        if not (name_hit or class_hit or bottom_wide_edit):
+            continue
+        # ComboBox (50003, e.g. Antigravity's contenteditable composer) must positively match chat keywords
+        if ct == 50003 and not (name_hit or class_hit):
+            continue
+
         score = 0.0
-        if ct == 50004:
-            score += 40.0
         if name_hit:
-            score += 35.0
+            score += 45.0
+        if class_hit:
+            score += 40.0
+        if ct == 50004:
+            score += 30.0
         score += min(35.0, lw / 18.0)
-        if cy_ratio >= 0.35:
-            score += 15.0 + min(10.0, cy_ratio * 10.0)
+        score += min(20.0, cy_ratio * 20.0)
         if score > best_score:
             best_score = score
             best_rect = (l, t, right, b)
@@ -267,20 +307,23 @@ class UIAInputTracker:
         if wake_now:
             self._wake.set()
 
-    def get_input_rect(self, hwnd, grace_sec=1.2):
+    def get_input_state(self, hwnd, grace_sec=0.5):
         if not hwnd:
-            return None
+            return None, False
         now = time.monotonic()
         with self._lock:
             entry = self._cache.get(hwnd)
             if not entry:
-                return None
+                return None, False
             cur_rect, _updated_at, last_valid, last_valid_at = entry
             if cur_rect is not None:
-                return cur_rect
+                return cur_rect, True
             if last_valid is not None and (now - last_valid_at) <= grace_sec:
-                return last_valid
-            return None
+                return last_valid, True
+            return None, True
+
+    def get_input_rect(self, hwnd, grace_sec=0.5):
+        return self.get_input_state(hwnd, grace_sec=grace_sec)[0]
 
     def _run(self):
         co_inited = False
@@ -333,7 +376,7 @@ class UIAInputTracker:
                     if len(self._cache) > 32:
                         self._cache = {hwnd: self._cache[hwnd]}
 
-                wait_s = 0.28 if fast_mode else 1.4
+                wait_s = 0.22 if fast_mode else 0.35
                 self._wake.wait(wait_s)
                 self._wake.clear()
         except Exception:
@@ -361,10 +404,19 @@ class UIAInputTracker:
             length = ctypes.c_int(0)
             if _vcall(arr, 3, ctypes.c_long, ctypes.POINTER(ctypes.c_int))(arr, ctypes.byref(length)) != 0:
                 return None
-            count = min(int(length.value), 32)
+            count = min(int(length.value), 64)
             if count <= 0:
                 return None
             get_el = _vcall(arr, 4, ctypes.c_long, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p))
+
+            def read_bstr(el_ptr, vtbl_idx):
+                b = ctypes.c_void_p()
+                _vcall(el_ptr, vtbl_idx, ctypes.c_long, ctypes.POINTER(ctypes.c_void_p))(el_ptr, ctypes.byref(b))
+                text = ctypes.wstring_at(b.value) if b.value else ""
+                if b.value:
+                    oleaut32.SysFreeString(b)
+                return text
+
             candidates = []
             for i in range(count):
                 item = ctypes.c_void_p()
@@ -373,15 +425,16 @@ class UIAInputTracker:
                         continue
                     ct = ctypes.c_int(0)
                     _vcall(item, 21, ctypes.c_long, ctypes.POINTER(ctypes.c_int))(item, ctypes.byref(ct))
+                    off = ctypes.c_int(0)
+                    _vcall(item, 35, ctypes.c_long, ctypes.POINTER(ctypes.c_int))(item, ctypes.byref(off))
                     rc = wintypes.RECT()
                     if _vcall(item, 43, ctypes.c_long, ctypes.POINTER(wintypes.RECT))(item, ctypes.byref(rc)) != 0:
                         continue
-                    bname = ctypes.c_void_p()
-                    _vcall(item, 23, ctypes.c_long, ctypes.POINTER(ctypes.c_void_p))(item, ctypes.byref(bname))
-                    nm = ctypes.wstring_at(bname.value) if bname.value else ""
-                    if bname.value:
-                        oleaut32.SysFreeString(bname)
-                    candidates.append((int(ct.value), nm, (rc.left, rc.top, rc.right, rc.bottom)))
+                    nm = read_bstr(item, 23)
+                    aid = read_bstr(item, 29)
+                    cls = read_bstr(item, 30)
+                    ht = read_bstr(item, 31)
+                    candidates.append((int(ct.value), nm, aid, cls, ht, int(off.value), (rc.left, rc.top, rc.right, rc.bottom)))
                 finally:
                     _com_release(item)
             return pick_chat_input_rect(candidates, win_rect, dpi_scale)
@@ -1132,7 +1185,17 @@ class FloatingBallApp:
                                 pos_cfg = self.get_effective_ball_position(matched)
                                 fast_uia = bool(isinstance(pos_cfg, dict) and pos_cfg.get("mode") == "input")
                                 self.uia_tracker.set_target(fg, rect, dpi, fast_mode=fast_uia)
-                                input_rect = self.uia_tracker.get_input_rect(fg) if fast_uia else None
+                                input_rect, _has_scanned = self.uia_tracker.get_input_state(fg, grace_sec=0.5)
+                                if input_rect is None:
+                                    # Not on a chat/conversation page (e.g. plugins marketplace / settings / search view):
+                                    # keep tracking foreground state, but hide the floating ball completely.
+                                    self.hide()
+                                    self.active_agent = matched
+                                    self.active_hwnd = fg
+                                    self.active_rect = rect
+                                    self.dpi_scale = dpi
+                                    self.root.after(150, self.tick)
+                                    return
                                 x, y, size = self.compute_position(rect, fb_cfg, matched, self.dpi_scale, input_rect=input_rect)
                                 self.show_at(x, y, size)
                                 if playback.get("speaking") and playback.get("agentId") == matched.get("id"):

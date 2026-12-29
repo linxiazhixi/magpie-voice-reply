@@ -1062,4 +1062,43 @@ describe("server API & custom TTS synthesis", () => {
       srv.close();
     }
   });
+
+  test("pick_chat_input_rect shows only on chat pages and rejects marketplace/settings/search/offscreen inputs", () => {
+    const pyScript = [
+      "import json, sys",
+      "with open(sys.argv[1], 'r', encoding='utf-8') as f:",
+      "    src = f.read()",
+      "ns = {}",
+      "exec(src[:src.index('class FloatingBallApp')], ns)",
+      "pick = ns['pick_chat_input_rect']",
+      "win = (0, 0, 3072, 1836)",
+      "scale = 1.75",
+      "cases = {",
+      "    'dsh_chat': pick([(50004, '搜索会话', '', 'GAkraW_searchInput', '搜索会话', 0, (368, 826, 377, 863)), (50004, '发消息或创建任务, / 调用指令, @ 文件或对话', '', 'GRgSLq_input', '', 0, (1198, 1615, 2369, 1680))], win, scale),",
+      "    'dsh_market': pick([(50004, '搜索会话', '', 'GAkraW_searchInput', '搜索会话', 0, (368, 826, 377, 863)), (50004, '搜索插件', '', 'searchInput', '', 0, (400, 300, 1800, 370))], win, scale),",
+      "    'agy_chat': pick([(50003, '消息输入框', '', 'max-h-[300px] rounded-md cursor-text', '', 0, (880, 1520, 2194, 1592))], win, scale),",
+      "    'agy_market': pick([(50004, '搜索插件...', '', 'search-box', '', 0, (320, 400, 2400, 470))], win, scale),",
+      "    'codex_chat': pick([(50004, '和 Codex 一起工作', '', 'ProseMirror', '', 0, (1136, 1670, 2384, 1740))], win, scale),",
+      "    'claude_new_center': pick([(50004, '提示', '', '', '', 0, (840, 920, 2230, 1020))], win, scale),",
+      "    'claude_active_bottom': pick([(50004, '提示', '', '', '', 0, (840, 1640, 2230, 1720))], win, scale),",
+      "    'settings_inputs': pick([(50004, 'API Key', '', '', '', 0, (900, 900, 2100, 970)), (50004, 'Proxy URL', '', '', '', 0, (900, 1100, 2100, 1170)), (50004, '搜索设置', '', '', '', 0, (900, 1300, 2100, 1370)), (50004, '筛选模型', '', '', '', 0, (900, 1500, 2100, 1570))], win, scale),",
+      "    'offscreen_chat': pick([(50004, '发消息或创建任务', '', 'GRgSLq_input', '', 1, (1198, 1615, 2369, 1680))], win, scale),",
+      "    'unnamed_bottom_composer': pick([(50004, '', '', '', '', 0, (950, 1620, 2000, 1690))], win, scale),",
+      "}",
+      "print(json.dumps({k: (list(v) if v else None) for k, v in cases.items()}))",
+    ].join("\n");
+    const proc = Bun.spawnSync(["python", "-c", pyScript, join(import.meta.dir, "..", "src", "floating_ball.pyw")]);
+    expect(proc.exitCode).toBe(0);
+    const out = JSON.parse(new TextDecoder().decode(proc.stdout).trim());
+    expect(out.dsh_chat).toEqual([1198, 1615, 2369, 1680]);
+    expect(out.dsh_market).toBeNull();
+    expect(out.agy_chat).toEqual([880, 1520, 2194, 1592]);
+    expect(out.agy_market).toBeNull();
+    expect(out.codex_chat).toEqual([1136, 1670, 2384, 1740]);
+    expect(out.claude_new_center).toEqual([840, 920, 2230, 1020]);
+    expect(out.claude_active_bottom).toEqual([840, 1640, 2230, 1720]);
+    expect(out.settings_inputs).toBeNull();
+    expect(out.offscreen_chat).toBeNull();
+    expect(out.unnamed_bottom_composer).toEqual([950, 1620, 2000, 1690]);
+  });
 });
